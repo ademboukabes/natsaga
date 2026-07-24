@@ -133,7 +133,9 @@ class SagaState(Base):
         Index(
             "idx_saga_timeout",
             "step_deadline",
-            postgresql_where=text("status = 'running' AND step_deadline IS NOT NULL"),
+            postgresql_where=text(
+                "status IN ('running', 'compensating') AND step_deadline IS NOT NULL"
+            ),
         ),
         # ── Partial index: crash-recovery scan ───────────────────────────────
         # On orchestrator restart, pick up sagas that were in-flight:

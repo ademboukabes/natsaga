@@ -175,8 +175,8 @@ class TimeoutChecker:
                     logger.info(
                         "TimeoutChecker: %d expired saga(s) detected.", len(expired)
                     )
-                    for saga_id, step_index, saga_type, deadline in expired:
-                        await self._handle_timeout(saga_id, step_index, saga_type, deadline)
+                    for saga_id, step_index, status, saga_type, deadline in expired:
+                        await self._handle_timeout(saga_id, step_index, status, saga_type, deadline)
             except Exception as exc:
                 # Log and continue — a transient DB error should not kill the worker.
                 logger.exception(
@@ -196,7 +196,7 @@ class TimeoutChecker:
 
     async def _fetch_expired(
         self,
-    ) -> list[tuple[uuid.UUID, int, str, datetime]]:
+    ) -> list[tuple[uuid.UUID, int, str, str, datetime]]:
         """
         Fetch up to _POLL_BATCH_SIZE sagas whose step_deadline has passed.
 
@@ -213,11 +213,12 @@ class TimeoutChecker:
                 select(
                     SagaState.id,
                     SagaState.current_step,
+                    SagaState.status,
                     SagaState.saga_type,
                     SagaState.step_deadline,
                 )
                 .where(
-                    SagaState.status == "running",
+                    SagaState.status.in_(["running", "compensating"]),
                     SagaState.step_deadline.is_not(None),
                     SagaState.step_deadline < now,
                 )
@@ -231,6 +232,7 @@ class TimeoutChecker:
             (
                 uuid.UUID(str(r.id)),
                 int(r.current_step),
+                str(r.status),
                 str(r.saga_type),
                 r.step_deadline,
             )
@@ -241,6 +243,7 @@ class TimeoutChecker:
         self,
         saga_id: uuid.UUID,
         step_index: int,
+        status: str,
         saga_type: str,
         deadline: datetime,
     ) -> None:
@@ -266,7 +269,10 @@ class TimeoutChecker:
             overdue_seconds,
         )
         try:
-            await self._orchestrator.on_step_failure(saga_id, step_index, error)
+            if status == "running":
+                await self._orchestrator.on_step_failure(saga_id, step_index, error)
+            elif status == "compensating":
+                await self._orchestrator.on_compensation_failure(saga_id, step_index, error)
         except Exception as exc:
             logger.exception(
                 "Error handling timeout for saga_id=%s step=%d: %s",
