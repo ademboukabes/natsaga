@@ -125,8 +125,8 @@ async def create_order(order: OrderIn, session: AsyncSession = Depends(get_sessi
 Run the two background workers:
 
 ```bash
-natsaga listener start          # routes NATS responses to the orchestrator
-natsaga timeout-checker start   # detects and compensates stuck steps
+natsaga listener start --app myapp.main:orchestrator
+natsaga timeout-checker start --app myapp.main:orchestrator
 ```
 
 If `reserve_inventory` fails, `natsaga` automatically publishes to `payment.release` — no manual rollback code required.
