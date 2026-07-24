@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "natsaga"
+version = "0.1.0"
+description = "Orchestration-based Saga Pattern for async microservices — NATS JetStream + PostgreSQL"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = [
+    "saga",
+    "nats",
+    "jetstream",
+    "postgresql",
+    "event-driven",
+    "microservices",
+    "distributed-transactions",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries",
+    "Framework :: AsyncIO",
+]
+
+dependencies = [
+    # Transactional outbox: atomic state + NATS publish for every saga transition.
+    # Pinned to the compatible-release specifier (~=) because 0.x is alpha —
+    # a 0.2.0 release may introduce breaking API changes.
+    "nats-outbox~=0.1.0",
+    # Inherited transitively from nats-outbox, declared explicitly for clarity
+    # so natsaga requirements are self-documenting.
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg>=0.29",
+    "nats-py>=2.6",
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+]
+
+[project.optional-dependencies]
+metrics = [
+    "prometheus-client>=0.20",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    # testcontainers: real Postgres + NATS instances in Docker for integration tests.
+    # No mocks for the critical saga state-machine logic.
+    "testcontainers[postgres]>=4.0",
+    "docker>=7.0",
+    "pytest-timeout>=2.3",
+    "prometheus-client>=0.20",
+    "ruff>=0.4",
+    "mypy>=1.10",
+    "pyright>=1.1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["natsaga"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+timeout = 120
+testpaths = ["tests"]
+markers = [
+    "integration: marks tests as integration tests (require Docker)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+ignore_missing_imports = true
