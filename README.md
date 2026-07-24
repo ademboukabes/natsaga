@@ -187,9 +187,9 @@ If `reserve_inventory` fails, `natsaga` automatically publishes to `payment.rele
 ### Failure path — compensation in reverse order
 
 ```
-Step 1: reserve_payment    ✅ succeeded
-Step 2: reserve_inventory  ✅ succeeded
-Step 3: schedule_shipping  ❌ FAILED
+Step 1: reserve_payment     succeeded
+Step 2: reserve_inventory   succeeded
+Step 3: schedule_shipping   FAILED
                 │
                 ▼
      compensation begins, reverse order
