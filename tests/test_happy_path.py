@@ -12,13 +12,13 @@ Scenario
 
 import asyncio
 import uuid
+from typing import Any
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from natsaga.core.models import SagaState, SagaStepLog
-from natsaga.listener import SagaListener
 from natsaga.orchestrator import SagaOrchestrator
 
 from .conftest import ThreeStepSaga, publish_response
@@ -31,13 +31,10 @@ async def test_happy_path_all_steps_succeed(
     nats_client: object,
     jetstream: object,
     running_relay: None,
+    listener_factory: Any,
 ) -> None:
     """All 3 steps succeed → saga reaches status=completed."""
-    listener = SagaListener(
-        js=jetstream,  # type: ignore[arg-type]
-        orchestrator=orchestrator,
-        stream_name="SAGA_RESPONSES",
-    )
+    listener = listener_factory(orchestrator)
     await listener.subscribe_all()
 
     saga_id = await orchestrator.start(
@@ -50,7 +47,7 @@ async def test_happy_path_all_steps_succeed(
 
     # Step 0: reserve_payment succeeds
     await publish_response(
-        nats_client,  # type: ignore[arg-type]
+        nats_client,
         "payment.reserve",
         saga_id,
         step_index=0,
@@ -61,7 +58,7 @@ async def test_happy_path_all_steps_succeed(
 
     # Step 1: reserve_inventory succeeds
     await publish_response(
-        nats_client,  # type: ignore[arg-type]
+        nats_client,
         "inventory.reserve",
         saga_id,
         step_index=1,
@@ -72,7 +69,7 @@ async def test_happy_path_all_steps_succeed(
 
     # Step 2: schedule_shipping succeeds
     await publish_response(
-        nats_client,  # type: ignore[arg-type]
+        nats_client,
         "shipping.schedule",
         saga_id,
         step_index=2,
@@ -106,4 +103,3 @@ async def test_happy_path_all_steps_succeed(
             assert log.outcome == "success"
             assert log.finished_at is not None
 
-    await listener.stop()

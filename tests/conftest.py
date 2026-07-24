@@ -14,27 +14,57 @@ subjects used in tests: "*.response.>"
 
 import asyncio
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 import nats
 import pytest
 import pytest_asyncio
 from nats_outbox.core.models import create_tables as create_outbox_tables
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from testcontainers.postgres import PostgresContainer  # type: ignore[import-untyped]
+from testcontainers.postgres import PostgresContainer
 
 from natsaga.core.models import create_tables as create_saga_tables
 from natsaga.core.saga import Saga
 from natsaga.core.step import Step
+from natsaga.listener import SagaListener
 from natsaga.orchestrator import SagaOrchestrator
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
 NATS_URL = "nats://localhost:4222"
 SAGA_RESPONSE_STREAM = "SAGA_RESPONSES"
-SAGA_RESPONSE_SUBJECTS = ["*.response.>"]
+SAGA_RESPONSE_SUBJECTS = [
+    "payment.reserve.response.>",
+    "payment.release.response.>",
+    "inventory.reserve.response.>",
+    "inventory.release.response.>",
+    "shipping.schedule.response.>",
+    "shipping.cancel.response.>",
+    "payment.reserve.timeout_test.response.>",
+    "payment.release.timeout_test.response.>",
+    "payment.reserve.compfail.response.>",
+    "payment.release.compfail.response.>",
+    "inventory.reserve.compfail.response.>",
+    "inventory.release.compfail.response.>",
+]
 
+SAGA_ACTIONS_STREAM = "SAGA_ACTIONS"
+SAGA_ACTIONS_SUBJECTS = [
+    "payment.reserve",
+    "payment.release",
+    "inventory.reserve",
+    "inventory.release",
+    "shipping.schedule",
+    "shipping.cancel",
+    "payment.reserve.timeout_test",
+    "payment.release.timeout_test",
+    "payment.reserve.compfail",
+    "payment.release.compfail",
+    "inventory.reserve.compfail",
+    "inventory.release.compfail",
+]
 
 # ── Postgres container ────────────────────────────────────────────────────────
 
@@ -76,6 +106,17 @@ def session_factory(engine: Any, tables: None) -> async_sessionmaker[AsyncSessio
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def clean_db(engine: Any) -> AsyncGenerator[None, None]:
+    """Truncate tables between tests to ensure strict test isolation."""
+    yield
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE saga_state RESTART IDENTITY CASCADE"))
+        await conn.execute(text("TRUNCATE saga_step_log RESTART IDENTITY CASCADE"))
+        await conn.execute(text("TRUNCATE outbox_events RESTART IDENTITY CASCADE"))
+        await conn.execute(text("TRUNCATE inbox_events RESTART IDENTITY CASCADE"))
+
+
 # ── NATS container ────────────────────────────────────────────────────────────
 # testcontainers does not have a built-in NATS container, so we use the
 # generic DockerContainer with the nats:2-alpine image and JetStream enabled.
@@ -84,7 +125,7 @@ def session_factory(engine: Any, tables: None) -> async_sessionmaker[AsyncSessio
 @pytest.fixture(scope="session")
 def nats_container() -> Any:
     """Start a real NATS JetStream container for the entire test session."""
-    from testcontainers.core.container import DockerContainer  # type: ignore[import-untyped]
+    from testcontainers.core.container import DockerContainer
 
     container = (
         DockerContainer("nats:2-alpine")
@@ -116,7 +157,7 @@ async def jetstream(nats_client: Any) -> Any:
     """JetStream context with SAGA_RESPONSES stream created once."""
     js = nats_client.jetstream()
     try:
-        await js.find_stream(SAGA_RESPONSE_STREAM)
+        await js.stream_info(SAGA_RESPONSE_STREAM)
     except Exception:
         from nats.js.api import StreamConfig
 
@@ -125,7 +166,21 @@ async def jetstream(nats_client: Any) -> Any:
                 name=SAGA_RESPONSE_STREAM,
                 subjects=SAGA_RESPONSE_SUBJECTS,
                 max_msgs=100_000,
-                duplicate_window=120_000_000_000,  # 2 minutes in nanoseconds
+                duplicate_window=120.0,  # 2 minutes in seconds (nats-py converts to ns)
+            )
+        )
+
+    try:
+        await js.stream_info(SAGA_ACTIONS_STREAM)
+    except Exception:
+        from nats.js.api import StreamConfig
+
+        await js.add_stream(
+            StreamConfig(
+                name=SAGA_ACTIONS_STREAM,
+                subjects=SAGA_ACTIONS_SUBJECTS,
+                max_msgs=100_000,
+                duplicate_window=120.0,
             )
         )
     return js
@@ -216,8 +271,34 @@ async def running_relay(
     await relay.stop()
     task.cancel()
     import contextlib
-    async with contextlib.suppress(asyncio.CancelledError):
+    with contextlib.suppress(asyncio.CancelledError):
         await task
+
+
+@pytest_asyncio.fixture
+async def listener_factory(
+    jetstream: Any,
+) -> AsyncGenerator[Callable[[SagaOrchestrator], SagaListener], None]:
+    """
+    Fixture that provides a factory to create SagaListeners.
+    Guarantees cleanup of all created listeners after the test to avoid
+    'consumer already bound' errors in subsequent tests.
+    """
+    listeners: list[SagaListener] = []
+
+    def factory(orchestrator: SagaOrchestrator) -> SagaListener:
+        listener = SagaListener(
+            js=jetstream,
+            orchestrator=orchestrator,
+            stream_name="SAGA_RESPONSES",
+        )
+        listeners.append(listener)
+        return listener
+
+    yield factory
+
+    for listener in listeners:
+        await listener.stop()
 
 
 # ── Helper: publish a saga response directly to NATS ─────────────────────────

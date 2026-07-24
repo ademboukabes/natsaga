@@ -41,18 +41,33 @@ Usage (programmatic)::
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    # Imported only during type-checking (prometheus_client may not be installed).
+    # At runtime, we check _PROMETHEUS_AVAILABLE and raise ImportError if needed.
+    pass  # pyright: ignore[reportMissingImports]
+
 try:
     from prometheus_client import (  # pyright: ignore[reportMissingImports]
-        Counter,
-        Histogram,
-        start_http_server,
+        Counter as _Counter,
+    )
+    from prometheus_client import (
+        Histogram as _Histogram,
+    )
+    from prometheus_client import (
+        start_http_server as _start_http_server,
     )
 
     _PROMETHEUS_AVAILABLE = True
+
+    # Expose under the canonical names for use in SagaMetrics.__init__.
+    _counter_cls: Any = _Counter
+    _histogram_cls: Any = _Histogram
+    _start_server: Any = _start_http_server
+
 except ImportError:
     _PROMETHEUS_AVAILABLE = False
 
@@ -69,7 +84,9 @@ except ImportError:
         def observe(self, *args: Any, **kwargs: Any) -> None:
             pass
 
-    Counter = Histogram = start_http_server = _DummyMetric()
+    _counter_cls = _DummyMetric()
+    _histogram_cls = _DummyMetric()
+    _start_server = _DummyMetric()
 
 
 class SagaMetrics:
@@ -94,33 +111,33 @@ class SagaMetrics:
                 "Install it with: pip install natsaga[metrics]"
             )
 
-        self.started_total = Counter(
+        self.started_total: Any = _counter_cls(
             f"{namespace}_started_total",
             "Total number of saga instances started.",
             ["saga_type"],
         )
 
-        self.completed_total = Counter(
+        self.completed_total: Any = _counter_cls(
             f"{namespace}_completed_total",
             "Total number of saga instances that reached status=completed.",
             ["saga_type"],
         )
 
-        self.failed_total = Counter(
+        self.failed_total: Any = _counter_cls(
             f"{namespace}_failed_total",
             "Total number of saga instances that reached status=failed "
             "(forward step failed, all compensations succeeded).",
             ["saga_type"],
         )
 
-        self.compensation_failed_total = Counter(
+        self.compensation_failed_total: Any = _counter_cls(
             f"{namespace}_compensation_failed_total",
             "Total number of saga instances that reached status=compensation_failed. "
             "Non-zero value requires human intervention (V1 policy: no auto-retry).",
             ["saga_type"],
         )
 
-        self.step_duration_seconds = Histogram(
+        self.step_duration_seconds: Any = _histogram_cls(
             f"{namespace}_step_duration_seconds",
             "Time in seconds from step command dispatch to response received. "
             "Measures end-to-end step latency including NATS roundtrip and "
@@ -159,5 +176,5 @@ async def start_metrics_server(port: int, addr: str = "") -> None:
         return
 
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, lambda: start_http_server(port, addr=addr))
+    await loop.run_in_executor(None, lambda: _start_server(port, addr=addr))
     logger.info("Prometheus metrics server started on :%d/metrics", port)

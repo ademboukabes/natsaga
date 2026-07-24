@@ -168,7 +168,7 @@ class SagaListener:
                 durable=durable_name,
                 config=ConsumerConfig(
                     deliver_policy=DeliverPolicy.ALL,
-                    ack_wait=int(self._ack_wait_seconds * 1_000_000_000),  # nanoseconds
+                    ack_wait=self._ack_wait_seconds,
                 ),
                 cb=self._make_handler(subject),
                 manual_ack=True,

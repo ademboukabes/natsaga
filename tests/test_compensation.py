@@ -19,13 +19,13 @@ Scenario
 
 import asyncio
 import uuid
+from typing import Any
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from natsaga.core.models import SagaState, SagaStepLog
-from natsaga.listener import SagaListener
 from natsaga.orchestrator import SagaOrchestrator
 
 from .conftest import ThreeStepSaga, publish_response
@@ -36,15 +36,10 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
     orchestrator: SagaOrchestrator,
     session_factory: async_sessionmaker[AsyncSession],
     nats_client: object,
-    jetstream: object,
-    running_relay: None,
+    listener_factory: Any,
 ) -> None:
-    """Step 1 fails → step 0 compensation triggered in reverse order → status=failed."""
-    listener = SagaListener(
-        js=jetstream,  # type: ignore[arg-type]
-        orchestrator=orchestrator,
-        stream_name="SAGA_RESPONSES",
-    )
+    """Step 1 fails → step 0 is compensated."""
+    listener = listener_factory(orchestrator)
     await listener.subscribe_all()
 
     saga_id = await orchestrator.start(
@@ -55,7 +50,7 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
 
     # Step 0 succeeds.
     await publish_response(
-        nats_client,  # type: ignore[arg-type]
+        nats_client,
         "payment.reserve",
         saga_id,
         step_index=0,
@@ -66,7 +61,7 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
 
     # Step 1 fails — inventory out of stock.
     await publish_response(
-        nats_client,  # type: ignore[arg-type]
+        nats_client,
         "inventory.reserve",
         saga_id,
         step_index=1,
@@ -89,7 +84,7 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
 
     # Compensation for step 0 (payment.release) succeeds.
     await publish_response(
-        nats_client,  # type: ignore[arg-type]
+        nats_client,
         "payment.release",
         saga_id,
         step_index=0,
@@ -137,4 +132,3 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
             "Step 1 compensation should NOT be triggered — it never succeeded."
         )
 
-    await listener.stop()

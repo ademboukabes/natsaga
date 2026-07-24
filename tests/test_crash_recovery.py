@@ -32,6 +32,7 @@ with the same saga_id, which the test also verifies).
 
 import asyncio
 import uuid
+from typing import Any
 
 import pytest
 from nats_outbox.core.models import OutboxEvent
@@ -48,8 +49,7 @@ from .conftest import ThreeStepSaga
 async def test_crash_recovery_no_duplicate_command(
     session_factory: async_sessionmaker[AsyncSession],
     nats_client: object,
-    jetstream: object,
-    running_relay: None,
+    listener_factory: Any,
 ) -> None:
     """
     Orchestrator restart does not re-dispatch already-committed step command.
