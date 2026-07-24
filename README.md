@@ -36,10 +36,10 @@ There is no ACID transaction that spans all three. If step 2 fails, step 1 must 
 
 | | Status |
 |---|---|
-| Async-native | ❌ Existing Python saga libraries predate `async`/`await` |
-| NATS JetStream support | ❌ Built for Celery/Kafka, not NATS |
-| Actively maintained | ❌ Last meaningful updates years old |
-| Crash-safe by construction | ❌ Relies on application-level discipline, not atomic guarantees |
+| Async-native |  Existing Python saga libraries predate `async`/`await` |
+| NATS JetStream support |  Built for Celery/Kafka, not NATS |
+| Actively maintained |  Last meaningful updates years old |
+| Crash-safe by construction |  Relies on application-level discipline, not atomic guarantees |
 
 `natsaga` fills this gap: an async-first, NATS JetStream-native saga orchestrator with atomic state transitions, deterministic idempotency, mandatory timeouts, and a complete audit trail — the properties a production system actually needs from this pattern.
 
