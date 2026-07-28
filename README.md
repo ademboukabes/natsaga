@@ -22,7 +22,7 @@ Distributed transactions across microservices, without a distributed transaction
 
 ## The Problem
 
-Modern systems decompose business operations across multiple services, each owning its own database. Placing an order might require:
+Modern systems decompose business operations across multiple services, each owning its own database. Placing an order might require :
 
 ```
 1. Payment Service    →  reserve the charge
