@@ -111,8 +111,17 @@ def session_factory(engine: Any, tables: None) -> async_sessionmaker[AsyncSessio
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def clean_db(engine: Any) -> AsyncGenerator[None, None]:
-    """Truncate tables between tests to ensure strict test isolation."""
+async def clean_db(request: pytest.FixtureRequest) -> AsyncGenerator[None, None]:
+    """
+    Truncate tables after each integration test to ensure strict isolation.
+
+    Unit tests (not marked `integration`) skip this entirely, so they run
+    without Docker.
+    """
+    if request.node.get_closest_marker("integration") is None:
+        yield
+        return
+    engine = request.getfixturevalue("engine")
     yield
     async with engine.begin() as conn:
         await conn.execute(text("TRUNCATE saga_state RESTART IDENTITY CASCADE"))
