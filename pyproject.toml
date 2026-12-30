@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "natsaga"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Orchestration-based Saga Pattern for async microservices — NATS JetStream + PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -70,6 +70,9 @@ dev = [
 
 [project.scripts]
 natsaga = "natsaga.cli:app"
+
+[tool.hatch.version]
+path = "natsaga/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["natsaga"]

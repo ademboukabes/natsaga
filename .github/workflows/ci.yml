@@ -22,13 +22,19 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,metrics]"
+          pip install -e ".[all,dev]"
 
       - name: Lint with ruff
         run: ruff check natsaga/ tests/
 
       - name: Type check with mypy
         run: mypy --strict natsaga/
+
+      - name: Type check with pyright
+        run: pyright
+
+      - name: Unit tests
+        run: pytest tests/ -v -m "not integration"
 
   test:
     name: Integration Tests
@@ -47,7 +53,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,metrics]"
+          pip install -e ".[all,dev]"
 
       - name: Run integration tests
         run: |
