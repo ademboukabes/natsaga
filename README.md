@@ -107,27 +107,51 @@ class OrderSaga(Saga):
         ]
 ```
 
-Start it from your FastAPI endpoint:
+Create and register the orchestrator once, at module level:
 
 ```python
+# myapp/main.py
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from natsaga.observability import SagaMetrics
 from natsaga.orchestrator import SagaOrchestrator
 
+engine = create_async_engine("postgresql+asyncpg://user:pass@localhost:5432/myapp")
+session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+orchestrator = SagaOrchestrator(session_factory, metrics=SagaMetrics())  # metrics optional
+orchestrator.register(OrderSaga)
+```
+
+Start it from your FastAPI endpoint. Passing your own `session` makes the domain
+write and the saga start **one atomic commit** — no order without a saga, no saga
+without an order:
+
+```python
 @app.post("/orders")
 async def create_order(order: OrderIn, session: AsyncSession = Depends(get_session)):
+    db_order = Order(id=uuid4(), amount=order.amount)
+    session.add(db_order)
     saga_id = await orchestrator.start(
         OrderSaga,
-        payload={"order_id": order.id, "amount": order.amount},
-        session=session,
+        payload={"order_id": str(db_order.id), "amount": order.amount},
+        session=session,  # committed by start(); don't commit it yourself
     )
     return {"saga_id": saga_id, "status": "processing"}
 ```
 
-Run the two background workers:
+Omit `session` and `start()` opens and commits its own. Either way, don't call it
+inside an `async with session.begin():` block (a `nats-outbox` limitation).
+
+Run the three background workers:
 
 ```bash
-natsaga listener start --app myapp.main:orchestrator
+nats-outbox relay start                                    # publishes saga commands to NATS
+natsaga listener start --app myapp.main:orchestrator       # routes microservice responses
 natsaga timeout-checker start --app myapp.main:orchestrator
 ```
+
+The `nats-outbox` relay is required: without it, saga commands are committed to
+`outbox_events` but never reach NATS, and every saga eventually times out.
 
 If `reserve_inventory` fails, `natsaga` automatically publishes to `payment.release` — no manual rollback code required.
 
@@ -208,13 +232,14 @@ outcome=success           outcome=success
       saga_state.status = "failed"
 ```
 
-### The three workers
+### The components
 
 | Component | Role | Trigger |
 |---|---|---|
 | `SagaOrchestrator` | Persists saga state, dispatches the next command, drives compensation | Called directly on `start()`; called by the listener and timeout checker on response/expiry |
 | `SagaListener` | Subscribes to `*.response.>` on JetStream, routes outcomes | Every microservice response |
 | `TimeoutChecker` | Polls `saga_state` for expired `step_deadline`, triggers compensation | Every `poll_interval` seconds (default 5s) |
+| `nats-outbox` relay | Publishes committed `outbox_events` rows (the saga commands) to JetStream | Continuously polls `outbox_events` |
 
 ## Data Model
 
@@ -234,7 +259,7 @@ outcome=success           outcome=success
 
 ### `saga_step_log` — the audit trail
 
-Append-only, one row per attempted transition (forward or compensating):
+One row per attempted transition (forward or compensating), inserted with `outcome='pending'` when the command is dispatched and updated once with `success`, `failure` or `timeout`:
 
 ```sql
 SELECT step_name, direction, outcome, error, finished_at
@@ -253,7 +278,8 @@ Stated precisely — not as marketing claims, but as what is actually tested:
 - **No duplicate step execution on orchestrator crash-restart.** Each command's `event_id` is a UUID v5 derived from `(saga_id, step_index, direction)` — deterministic and stable across processes, so a restarted orchestrator recognizes work already in flight instead of re-dispatching it.
 - **No double state advancement on concurrent or duplicate responses.** State transitions are guarded by `SELECT ... FOR UPDATE` followed by a status/step check inside the same transaction — a second, duplicate, or racing response is a verified no-op, not a best-effort one.
 - **No silently stuck sagas.** Every step declares a mandatory `timeout_seconds`; there is no default that lets a step wait forever.
-- **No silent compensation failures.** If a compensating action itself fails, the saga enters a terminal `compensation_failed` state and increments a Prometheus counter — it does not retry silently forever, and it does not pretend to have succeeded.
+- **No silent compensation failures.** If a compensating action itself fails or times out, the saga enters a terminal `compensation_failed` state, logs at `ERROR`, and (with `metrics=SagaMetrics()`) increments `saga_compensation_failed_total` — it does not retry silently forever, and it does not pretend to have succeeded.
+- **Responses are routed by subject, not by state.** A forward response can only ever drive the forward path, and a compensation response the compensation path.
 
 What `natsaga` does **not** guarantee: exactly-once execution of the domain action itself (a step can theoretically execute twice if a microservice fails to be idempotent on message redelivery — that responsibility sits with the microservice, as it does in any at-least-once system, not with the orchestrator).
 
@@ -282,18 +308,34 @@ async def handle_reserve_payment(msg: Msg) -> None:
     )
 ```
 
-**2. Publish the result to the exact response subject** — `{action_subject}.response.{saga_id}.{step_index}` — with an `outcome` field of `success` or `failure`. This convention is load-bearing: it's what lets `SagaListener` route a response to the correct saga and step without ambiguity. Getting this subject format wrong is the single most common integration mistake — test it against a real NATS instance, not a mock, before deploying a new saga participant.
+**2. Publish the result to the exact response subject** — the subject the command arrived on, plus `.response.{saga_id}.{step_index}` — with a JSON object body whose `outcome` is `success` or `failure`:
+
+| Command received on | Reply on |
+|---|---|
+| `payment.reserve` (action) | `payment.reserve.response.{saga_id}.{step_index}` |
+| `payment.release` (compensation) | `payment.release.response.{saga_id}.{step_index}` |
+
+This convention is load-bearing: the subject tells `SagaListener` which saga, which step **and which direction** a response belongs to. Deriving the direction from the subject is what stops a late or redelivered forward response from being mistaken for a compensation response once a saga is rolling back — so keep action and compensation subjects distinct. `result`, when present, must be a JSON object; it is merged into the saga's `context`.
+
+Malformed responses (bad subject, invalid JSON, unknown `outcome`, non-object `result`) are terminated rather than redelivered. Unexpected processing errors are NAK'd with a delay and retried up to `max_deliver` times (default 10). Getting the subject format wrong is the single most common integration mistake — test it against a real NATS instance, not a mock, before deploying a new saga participant.
 
 ## Configuration
 
+The database connection comes from the `session_factory` of the orchestrator you point `--app` at. The worker CLI reads:
+
 ```bash
-NATSAGA_DATABASE_URL=postgresql+asyncpg://user:pass@localhost:5432/myapp
+NATSAGA_APP=myapp.main:orchestrator # same as --app
 NATSAGA_NATS_URL=nats://localhost:4222
+NATSAGA_STREAM_NAME=SAGA_RESPONSES  # JetStream stream holding *.response.> subjects
 NATSAGA_TIMEOUT_POLL_INTERVAL=5.0   # seconds between timeout scans
-NATSAGA_METRICS_PORT=9091           # 0 disables the Prometheus exporter
+NATSAGA_METRICS_PORT=9091           # 0 (default) disables the Prometheus exporter
 ```
 
+The relay is configured by `nats-outbox` itself (`OUTBOX_DATABASE_URL`, `OUTBOX_NATS_URL`, …).
+
 ## Observability
+
+Metrics are recorded when the orchestrator is created with `metrics=SagaMetrics()` (requires `pip install natsaga[metrics]`), and only after the corresponding transaction commits. Expose them with `--metrics-port` on the workers, or `start_metrics_server(port)` in your app.
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -323,11 +365,12 @@ NATSAGA_METRICS_PORT=9091           # 0 disables the Prometheus exporter
 git clone https://github.com/ademboukabes/natsaga.git
 cd natsaga
 make install
-make test   # real Postgres + NATS via testcontainers
-make lint   # ruff + mypy --strict + pyright
+make test-unit   # fast, no Docker
+make test        # unit + integration: real Postgres + NATS via testcontainers
+make lint        # ruff + mypy --strict + pyright
 ```
 
-Integration coverage includes: happy path, failure-triggered compensation, timeout-triggered compensation, orchestrator crash-and-restart recovery, compensation failure (terminal state, no retry loop), and duplicate/concurrent response delivery (verified against a real NATS redelivery, not a mock).
+Integration coverage includes: happy path, failure-triggered compensation, timeout-triggered compensation (forward and compensating), orchestrator crash-and-restart recovery, compensation failure (terminal state, no retry loop), concurrent duplicate responses, late forward responses during compensation, atomic `start(session=...)`, and metrics.
 
 ## Roadmap
 
@@ -336,6 +379,24 @@ Integration coverage includes: happy path, failure-triggered compensation, timeo
 - [ ] Automatic, bounded retry of failed compensations
 - [ ] Parallel step groups (fan-out/fan-in)
 - [ ] Choreography-based saga variant
+
+## Upgrading an existing 0.2.0 database
+
+The step log now records `pending` and `timeout` outcomes, and the timeout index covers compensating sagas. If you created the tables from an earlier version (or from the old `schema.sql`), apply:
+
+```sql
+ALTER TABLE saga_step_log DROP CONSTRAINT chk_step_outcome;
+ALTER TABLE saga_step_log ADD CONSTRAINT chk_step_outcome
+    CHECK (outcome IN ('pending', 'success', 'failure', 'timeout')) NOT VALID;
+ALTER TABLE saga_step_log VALIDATE CONSTRAINT chk_step_outcome;
+UPDATE saga_step_log SET outcome = 'pending' WHERE finished_at IS NULL;
+
+DROP INDEX IF EXISTS idx_saga_timeout;
+CREATE INDEX CONCURRENTLY idx_saga_timeout ON saga_state (step_deadline)
+    WHERE status IN ('running', 'compensating') AND step_deadline IS NOT NULL;
+```
+
+Existing JetStream durable consumers keep their old configuration: to get the new `max_deliver` bound, delete the `natsaga_*` consumers once (they are recreated on the next `listener start`).
 
 ## License
 
