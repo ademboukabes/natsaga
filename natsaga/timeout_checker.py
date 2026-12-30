@@ -10,9 +10,10 @@ being called. Without an active detector, the saga would remain stuck in
 status='running' indefinitely — which is a correctness bug, not a feature gap.
 
 The TimeoutChecker polls the partial index idx_saga_timeout at a configurable
-interval (default: 5s). For each expired saga, it calls
-orchestrator.on_step_failure() with a synthetic timeout error, triggering the
-normal compensation cascade.
+interval (default: 5s). For each expired saga it calls
+orchestrator.on_step_failure(..., timed_out=True) for a forward step, or
+orchestrator.on_compensation_failure(..., timed_out=True) for a compensation,
+with a synthetic timeout error. The step log records outcome='timeout'.
 
 Polling vs LISTEN/NOTIFY
 -------------------------
@@ -22,10 +23,9 @@ the worker running LISTEN saga_deadline and a fallback poll. This would reduce
 mean detection latency to sub-second.
 
 V1 uses polling for simplicity: one fewer DDL artifact (trigger) to manage in
-migrations, and the 5s poll interval is acceptable in practice — the minimum
-recommended step.timeout_seconds is 30s, giving a worst-case 5s/30s ≈ 16%
-overshoot. LISTEN/NOTIFY is the correct V2 upgrade if sub-second detection
-is needed. Complexity deferred, not dismissed.
+migrations, and the 5s poll interval is acceptable in practice — for a 30s
+step timeout it means a worst-case 5s/30s ≈ 16% overshoot. LISTEN/NOTIFY is
+the correct V2 upgrade if sub-second detection is needed. Complexity deferred, not dismissed.
 
 Idempotency
 -----------
@@ -36,9 +36,15 @@ No double-compensation is possible.
 
 Multiple instances
 ------------------
-Multiple TimeoutChecker instances can run in parallel safely. The poll query
-uses FOR UPDATE SKIP LOCKED, so each worker locks only the rows it is
-processing. Expired sagas are distributed across workers without contention.
+Multiple TimeoutChecker instances can run in parallel *safely*, but not
+*cooperatively*: two instances may pick up the same expired saga on the same
+tick. Correctness comes from the orchestrator's SELECT FOR UPDATE guard — the
+first instance applies the timeout, the second sees the state has moved on and
+skips. The poll query's FOR UPDATE SKIP LOCKED only makes it skip rows that are
+locked at that instant (e.g. a response being processed right now); it does not
+partition work between instances, because the lock is released as soon as the
+poll transaction ends. Running a single instance is sufficient for most
+deployments.
 """
 
 import asyncio
@@ -200,12 +206,12 @@ class TimeoutChecker:
         """
         Fetch up to _POLL_BATCH_SIZE sagas whose step_deadline has passed.
 
-        Uses FOR UPDATE SKIP LOCKED so parallel TimeoutChecker instances
-        do not process the same saga concurrently.
+        FOR UPDATE SKIP LOCKED skips sagas whose row is locked right now (a
+        response is being applied), instead of blocking on them. The lock is
+        released when this transaction ends — the actual state mutation happens
+        in the orchestrator, under its own SELECT FOR UPDATE and state guard.
 
-        Returns a list of (saga_id, current_step, saga_type, step_deadline) tuples.
-        The lock is released immediately after the SELECT — the actual state
-        mutation happens in on_step_failure() with its own SELECT FOR UPDATE.
+        Returns a list of (saga_id, current_step, status, saga_type, step_deadline).
         """
         now = datetime.now(tz=UTC)
         async with self._session_factory() as session, session.begin():
@@ -250,10 +256,10 @@ class TimeoutChecker:
         """
         Trigger compensation for a single timed-out saga step.
 
-        Delegates to on_step_failure() with a synthetic timeout error message.
-        The SELECT FOR UPDATE inside on_step_failure() re-validates the state
-        before any mutation — if the step was completed between the poll and
-        this call, the guard skips it cleanly.
+        Delegates to on_step_failure() / on_compensation_failure() with
+        timed_out=True. The orchestrator's SELECT FOR UPDATE re-validates the
+        state before any mutation — if the step was completed between the poll
+        and this call, the guard skips it cleanly.
         """
         overdue_seconds = (datetime.now(tz=UTC) - deadline).total_seconds()
         error = (
@@ -270,9 +276,13 @@ class TimeoutChecker:
         )
         try:
             if status == "running":
-                await self._orchestrator.on_step_failure(saga_id, step_index, error)
+                await self._orchestrator.on_step_failure(
+                    saga_id, step_index, error, timed_out=True
+                )
             elif status == "compensating":
-                await self._orchestrator.on_compensation_failure(saga_id, step_index, error)
+                await self._orchestrator.on_compensation_failure(
+                    saga_id, step_index, error, timed_out=True
+                )
         except Exception as exc:
             logger.exception(
                 "Error handling timeout for saga_id=%s step=%d: %s",

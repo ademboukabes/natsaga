@@ -25,9 +25,9 @@ We simulate the crash by:
 3. Calling on_step_success() on the new orchestrator for step 0.
 4. Asserting the saga advances to step 1 without any duplicate outbox row for step 0.
 
-We also verify that the outbox_events table contains exactly one row for step 0
-(the deterministic event_id prevents duplicates even if start() were called twice
-with the same saga_id, which the test also verifies).
+We also verify that the outbox_events table contains exactly one row for step 0,
+and that calling start() a second time with the same saga_id is rejected
+atomically instead of dispatching a second command.
 """
 
 import asyncio
@@ -128,3 +128,29 @@ async def test_crash_recovery_no_duplicate_command(
         assert count_step1 == 1, (
             f"Expected 1 outbox row for step 1 after advancement, got {count_step1}"
         )
+
+
+@pytest.mark.integration
+async def test_start_twice_with_same_saga_id_is_rejected(
+    orchestrator: SagaOrchestrator,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A second start() with an existing saga_id fails and writes nothing."""
+    from sqlalchemy.exc import IntegrityError
+
+    saga_id = uuid.uuid4()
+    await orchestrator.start(ThreeStepSaga, payload={"n": 1}, saga_id=saga_id)
+
+    with pytest.raises(IntegrityError):
+        await orchestrator.start(ThreeStepSaga, payload={"n": 2}, saga_id=saga_id)
+
+    async with session_factory() as session:
+        count = await session.scalar(
+            select(func.count()).where(
+                OutboxEvent.event_id == _deterministic_event_id(saga_id, 0, "forward")
+            )
+        )
+        assert count == 1
+        state = await session.get(SagaState, saga_id)
+        assert state is not None
+        assert state.payload == {"n": 1}, "original saga must be untouched"

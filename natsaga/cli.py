@@ -18,6 +18,7 @@ import nats
 import typer
 
 from natsaga.listener import SagaListener
+from natsaga.observability import start_metrics_server
 from natsaga.orchestrator import SagaOrchestrator
 from natsaga.timeout_checker import TimeoutChecker
 
@@ -33,6 +34,16 @@ checker_app = typer.Typer(help="TimeoutChecker worker commands")
 
 app.add_typer(listener_app, name="listener")
 app.add_typer(checker_app, name="timeout-checker")
+
+_METRICS_PORT_OPTION = typer.Option(
+    0,
+    "--metrics-port",
+    help=(
+        "Expose Prometheus metrics on this port (0 disables). Metrics are only "
+        "recorded if the orchestrator was created with metrics=SagaMetrics()."
+    ),
+    envvar="NATSAGA_METRICS_PORT",
+)
 
 
 def import_attribute(path: str) -> Any:
@@ -77,6 +88,7 @@ def start_listener(
         help="JetStream stream name for saga responses",
         envvar="NATSAGA_STREAM_NAME",
     ),
+    metrics_port: int = _METRICS_PORT_OPTION,
 ) -> None:
     """Start the SagaListener worker."""
     sys.path.insert(0, os.getcwd())
@@ -86,6 +98,7 @@ def start_listener(
         raise typer.Exit(1)
 
     async def run() -> None:
+        await start_metrics_server(metrics_port)
         logger.info(f"Connecting to NATS at {nats_url}...")
         nc = await nats.connect(nats_url)
         listener = await SagaListener.from_nats_client(
@@ -104,6 +117,7 @@ def start_listener(
         logger.info("SagaListener is running. Press Ctrl+C to stop.")
         await stop_event.wait()
         logger.info("Shutting down...")
+        await listener.stop()
         await nc.close()
 
     asyncio.run(run())
@@ -124,6 +138,7 @@ def start_checker(
         help="Poll interval in seconds",
         envvar="NATSAGA_TIMEOUT_POLL_INTERVAL",
     ),
+    metrics_port: int = _METRICS_PORT_OPTION,
 ) -> None:
     """Start the TimeoutChecker worker."""
     sys.path.insert(0, os.getcwd())
@@ -132,14 +147,10 @@ def start_checker(
         logger.error(f"{app_path} is not a SagaOrchestrator instance.")
         raise typer.Exit(1)
 
-    # We need the session_factory from the orchestrator.
-    # The TimeoutChecker constructor expects (session_factory, orchestrator, ...)
-    # Accessing protected _session_factory is necessary here as it's the simplest way
-    # to tie the CLI to the existing orchestrator instance without requiring the user
-    # to export the session_factory separately.
-    session_factory = orchestrator._session_factory
+    session_factory = orchestrator.session_factory
 
     async def run() -> None:
+        await start_metrics_server(metrics_port)
         checker = TimeoutChecker(
             session_factory=session_factory,
             orchestrator=orchestrator,

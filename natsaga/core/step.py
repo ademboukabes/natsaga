@@ -20,16 +20,19 @@ and to compensation_subject when rolling back. JetStream stream configuration
 
 Response subject convention
 ----------------------------
-Microservices publish their response to:
-    {action_subject}.response.{saga_id}.{step_index}
+Microservices reply on the subject they were commanded on, suffixed with
+the saga id and step index:
+    {action_subject}.response.{saga_id}.{step_index}         # forward action
+    {compensation_subject}.response.{saga_id}.{step_index}   # compensation
 
 with a JSON payload:
     {"outcome": "success", "result": {...}}   # on success
     {"outcome": "failure", "error": "..."}    # on failure
 
-The SagaListener subscribes to {action_subject}.response.> and routes each
-incoming message to the correct SagaOrchestrator method. See listener.py for
-the full integration contract and a worked example.
+The SagaListener subscribes to {subject}.response.> for every action and
+compensation subject, and derives the direction from the subject. Keep action
+and compensation subjects distinct. See listener.py for the full integration
+contract and a worked example.
 """
 
 from dataclasses import dataclass
@@ -40,7 +43,7 @@ class Step:
     """
     Immutable descriptor for a single saga step.
 
-    Instances are typically declared as class-level attributes of a Saga subclass:
+    Instances are typically returned from a Saga subclass's steps() classmethod:
 
         class OrderCreationSaga(Saga):
             saga_type = "order_creation"

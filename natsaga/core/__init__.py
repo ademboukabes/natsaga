@@ -1,1 +1,1 @@
-# saga_nats.core
+# natsaga.core

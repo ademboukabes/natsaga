@@ -1,10 +1,11 @@
-.PHONY: install format lint test test-integration clean help
+.PHONY: install format lint test test-unit test-integration clean help
 
 # Configuration
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
 RUFF := .venv/bin/ruff
 MYPY := .venv/bin/mypy
+PYRIGHT := .venv/bin/pyright
 PYTEST := .venv/bin/pytest
 
 help: ## Show this help message
@@ -19,12 +20,16 @@ format: ## Auto-format code and fix simple linting issues using ruff
 	$(RUFF) check --fix .
 	$(RUFF) format .
 
-lint: ## Run strict type checking (mypy) and linting (ruff)
-	$(RUFF) check .
-	$(MYPY) .
+lint: ## Run linting (ruff) and strict type checking (mypy + pyright)
+	$(RUFF) check natsaga tests
+	$(MYPY) --strict natsaga
+	$(PYRIGHT) --pythonpath $(PYTHON)
 
 test: ## Run the full test suite (requires docker for integration tests)
 	$(PYTEST) -v
+
+test-unit: ## Run only unit tests (no Docker required)
+	$(PYTEST) tests/ -v -m "not integration"
 
 test-integration: ## Run only integration tests
 	$(PYTEST) tests/ -v -m integration

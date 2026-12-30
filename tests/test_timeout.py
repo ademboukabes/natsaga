@@ -101,16 +101,6 @@ async def test_step_timeout_triggers_compensation(
         assert state.step_deadline is None, "step_deadline should be cleared after timeout"
 
         # The step_log entry for step 0 forward must show outcome='timeout'.
-        # Note: the TimeoutChecker calls on_step_failure() which records the step
-        # log entry. The orchestrator sets outcome='failure' for the log —
-        # a separate 'timeout' path updates this to 'timeout'.
-        # See: orchestrator._handle_timeout_outcome() — implemented in the
-        # on_step_failure path with is_timeout=True flag.
-        #
-        # For V1 simplicity: timeout is recorded as outcome='failure' with an
-        # error message containing "timeout". A dedicated 'timeout' outcome
-        # requires a flag parameter to on_step_failure — deferred to V2.
-        # This assertion reflects the V1 behaviour.
         logs = (
             await session.execute(
                 select(SagaStepLog)
@@ -124,10 +114,10 @@ async def test_step_timeout_triggers_compensation(
             None,
         )
         assert step0_log is not None, "Step 0 forward log entry not found"
-        assert step0_log.outcome == "failure", (
-            f"Expected outcome=failure (timeout recorded as failure in V1), "
-            f"got {step0_log.outcome!r}"
+        assert step0_log.outcome == "timeout", (
+            f"Expected outcome=timeout, got {step0_log.outcome!r}"
         )
+        assert step0_log.finished_at is not None
         assert "timeout" in (step0_log.error or "").lower(), (
             f"Error message should contain 'timeout', got: {step0_log.error!r}"
         )
@@ -231,3 +221,17 @@ async def test_compensation_timeout_triggers_failure(
 
         assert final_state.status == "compensation_failed"
         assert final_state.step_deadline is None
+
+        from natsaga.core.models import SagaStepLog
+
+        comp_log = (
+            await session.execute(
+                select(SagaStepLog).where(
+                    SagaStepLog.saga_id == saga_id,
+                    SagaStepLog.step_index == 0,
+                    SagaStepLog.direction == "compensate",
+                )
+            )
+        ).scalar_one()
+        assert comp_log.outcome == "timeout"
+        assert comp_log.finished_at is not None
