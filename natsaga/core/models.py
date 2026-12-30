@@ -1,10 +1,10 @@
 """
-SQLAlchemy ORM models for saga-nats.
+SQLAlchemy ORM models for natsaga.
 
 Two tables are defined here:
 
   saga_state     — one row per saga instance; the authoritative state machine.
-  saga_step_log  — append-only audit trail; one row per step execution attempt.
+  saga_step_log  — audit trail; one row per step execution attempt.
 
 Schema design decisions
 -----------------------
@@ -35,17 +35,20 @@ step_deadline TIMESTAMPTZ — timeout detection
     Set to now() + step.timeout_seconds when a command is dispatched.
     Cleared (set NULL) on step completion. The timeout_checker worker polls:
         SELECT id FROM saga_state
-        WHERE status = 'running' AND step_deadline IS NOT NULL AND step_deadline < now()
+        WHERE status IN ('running', 'compensating')
+          AND step_deadline IS NOT NULL AND step_deadline < now()
         ORDER BY step_deadline LIMIT 50 FOR UPDATE SKIP LOCKED
-    The partial index idx_saga_timeout covers only (status='running', step_deadline IS NOT NULL),
+    The partial index idx_saga_timeout covers only active sagas with a deadline,
     keeping index size bounded to currently active sagas — not the full history.
 
 saga_step_log — mandatory for production auditability
     A saga row alone cannot answer: "which steps succeeded before the
     compensation failed, and in what order?" Without this table, an on-call
     engineer debugging a compensation_failed saga has no ordered event history
-    to reconstruct the failure sequence. The table is append-only (INSERT only,
-    never UPDATE), which is optimal for PostgreSQL.
+    to reconstruct the failure sequence. Each row is INSERTed with
+    outcome='pending' when the command is dispatched, then UPDATEd exactly once
+    when the response (or timeout) is processed. Rows are never deleted by
+    natsaga.
 
     Size estimate: a 10-step saga produces at most 20 rows (10 forward + 10
     compensations). At 10,000 saga completions/day that is 200,000 rows/day —
@@ -81,16 +84,16 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 class Base(DeclarativeBase):
     """
-    Declarative base for saga-nats tables.
+    Declarative base for natsaga tables.
 
     This is intentionally a separate Base from nats-outbox's Base (Option A
-    from the design review). Users manage saga-nats migrations independently,
+    from the design review). Users manage natsaga migrations independently,
     which avoids hidden coupling between the two libraries.
 
     To co-locate tables in one Alembic env, configure Alembic's target_metadata
     to include both bases:
         from nats_outbox.core.models import Base as OutboxBase
-        from saga_nats.core.models import Base as SagaBase
+        from natsaga.core.models import Base as SagaBase
         target_metadata = [OutboxBase.metadata, SagaBase.metadata]
     """
 
@@ -288,9 +291,11 @@ class SagaState(Base):
 
 class SagaStepLog(Base):
     """
-    Append-only audit trail for individual step executions.
+    Audit trail for individual step executions.
 
-    One row is written per step attempt (INSERT only, never UPDATE).
+    One row is written per step attempt: INSERTed with outcome='pending' when
+    the command is dispatched, then UPDATEd once with the final outcome
+    ('success' | 'failure' | 'timeout') and finished_at.
     This table exists to answer: "what happened, in what order, for this saga?"
     — a question that the saga_state row alone cannot answer.
 
@@ -313,7 +318,7 @@ class SagaStepLog(Base):
             name="chk_step_direction",
         ),
         CheckConstraint(
-            "outcome IN ('success', 'failure', 'timeout')",
+            "outcome IN ('pending', 'success', 'failure', 'timeout')",
             name="chk_step_outcome",
         ),
         # ── Index: fetch ordered history for a given saga ────────────────────
@@ -379,7 +384,11 @@ class SagaStepLog(Base):
     outcome: Mapped[str] = mapped_column(
         Text,
         nullable=False,
-        comment="'success' | 'failure' | 'timeout'.",
+        default="pending",
+        comment=(
+            "'pending' while awaiting a response, then "
+            "'success' | 'failure' | 'timeout'."
+        ),
     )
     error: Mapped[str | None] = mapped_column(
         Text,
@@ -436,7 +445,7 @@ class SagaStepLog(Base):
 
 async def create_tables(engine: Any) -> None:
     """
-    Create all saga-nats tables defined in this module.
+    Create all natsaga tables defined in this module.
 
     Convenience helper for tests and quick-start scripts.
     For production, generate Alembic migrations from this model:
@@ -449,6 +458,6 @@ async def create_tables(engine: Any) -> None:
 
 
 async def drop_tables(engine: Any) -> None:
-    """Drop all saga-nats tables. For tests only — never call in production."""
+    """Drop all natsaga tables. For tests only — never call in production."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

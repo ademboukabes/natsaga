@@ -31,12 +31,14 @@ saga_step_duration_seconds (Histogram):
 Usage (programmatic)::
 
     from natsaga.observability import SagaMetrics, start_metrics_server
+    from natsaga.orchestrator import SagaOrchestrator
 
     metrics = SagaMetrics()
+    orchestrator = SagaOrchestrator(session_factory, metrics=metrics)
     await start_metrics_server(port=9091)
 
-    # Pass to SagaOrchestrator (not yet wired — V1 metrics are incremented
-    # directly in the orchestrator methods via the metrics instance).
+Counters are incremented after the corresponding transaction commits, so a
+metric never reports a transition that was rolled back.
 """
 
 import asyncio
@@ -102,25 +104,33 @@ class SagaMetrics:
     namespace:
         Prefix for all metric names. Default: "saga".
         Change this if you have multiple saga orchestrators in the same process.
+    registry:
+        Optional prometheus_client CollectorRegistry. Defaults to the global
+        REGISTRY. Pass a dedicated registry in tests to avoid duplicate-name
+        errors when several SagaMetrics instances are created.
     """
 
-    def __init__(self, namespace: str = "saga") -> None:
+    def __init__(self, namespace: str = "saga", registry: Any = None) -> None:
         if not _PROMETHEUS_AVAILABLE:
             raise ImportError(
                 "prometheus-client is not installed. "
                 "Install it with: pip install natsaga[metrics]"
             )
 
+        extra: dict[str, Any] = {} if registry is None else {"registry": registry}
+
         self.started_total: Any = _counter_cls(
             f"{namespace}_started_total",
             "Total number of saga instances started.",
             ["saga_type"],
+            **extra,
         )
 
         self.completed_total: Any = _counter_cls(
             f"{namespace}_completed_total",
             "Total number of saga instances that reached status=completed.",
             ["saga_type"],
+            **extra,
         )
 
         self.failed_total: Any = _counter_cls(
@@ -128,6 +138,7 @@ class SagaMetrics:
             "Total number of saga instances that reached status=failed "
             "(forward step failed, all compensations succeeded).",
             ["saga_type"],
+            **extra,
         )
 
         self.compensation_failed_total: Any = _counter_cls(
@@ -135,6 +146,7 @@ class SagaMetrics:
             "Total number of saga instances that reached status=compensation_failed. "
             "Non-zero value requires human intervention (V1 policy: no auto-retry).",
             ["saga_type"],
+            **extra,
         )
 
         self.step_duration_seconds: Any = _histogram_cls(
@@ -144,6 +156,7 @@ class SagaMetrics:
             "microservice processing time.",
             ["saga_type", "step_name", "direction"],
             buckets=[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0],
+            **extra,
         )
 
         logger.info(
