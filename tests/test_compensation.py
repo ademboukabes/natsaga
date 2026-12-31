@@ -17,7 +17,6 @@ Scenario
 9. Assert: NO compensation for step 1 (it never succeeded)
 """
 
-import asyncio
 import uuid
 from typing import Any
 
@@ -28,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from natsaga.core.models import SagaState, SagaStepLog
 from natsaga.orchestrator import SagaOrchestrator
 
-from .conftest import ThreeStepSaga, publish_response
+from .conftest import ThreeStepSaga, publish_response, wait_for_saga
 
 
 @pytest.mark.integration
@@ -46,7 +45,6 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
         ThreeStepSaga,
         payload={"order_id": str(uuid.uuid4()), "amount": 49.99},
     )
-    await asyncio.sleep(0.5)
 
     # Step 0 succeeds.
     await publish_response(
@@ -57,7 +55,7 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
         outcome="success",
         payload={"result": {"payment_ref": "ch_abc"}},
     )
-    await asyncio.sleep(0.3)
+    await wait_for_saga(session_factory, saga_id, status="running", current_step=1)
 
     # Step 1 fails — inventory out of stock.
     await publish_response(
@@ -68,7 +66,7 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
         outcome="failure",
         payload={"error": "SKU-999 out of stock"},
     )
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="compensating", current_step=0)
 
     # At this point saga should be 'compensating', waiting for payment.release response.
     async with session_factory() as session:
@@ -90,7 +88,7 @@ async def test_failure_at_step_1_triggers_compensation_of_step_0(
         step_index=0,
         outcome="success",
     )
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="failed")
 
     async with session_factory() as session:
         state = await session.get(SagaState, saga_id)

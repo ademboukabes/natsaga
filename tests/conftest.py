@@ -23,7 +23,11 @@ import pytest_asyncio
 from nats_outbox.core.models import create_tables as create_outbox_tables
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from testcontainers.postgres import PostgresContainer
+
+try:  # recent testcontainers moved community modules here
+    from testcontainers.community.postgres import PostgresContainer
+except ImportError:  # pragma: no cover - older testcontainers
+    from testcontainers.postgres import PostgresContainer
 
 from natsaga.core.models import create_tables as create_saga_tables
 from natsaga.core.saga import Saga
@@ -336,3 +340,41 @@ async def publish_response(
     subject = f"{action_subject}.response.{saga_id}.{step_index}"
     body = {"outcome": outcome, **(payload or {})}
     await nats_client.publish(subject, json.dumps(body).encode())
+
+
+# ── Helper: wait for a saga to reach a state ─────────────────────────────────
+
+
+async def wait_for_saga(
+    session_factory: async_sessionmaker[AsyncSession],
+    saga_id: uuid.UUID,
+    *,
+    status: str,
+    current_step: int | None = None,
+    timeout: float = 10.0,
+) -> Any:
+    """
+    Poll saga_state until the saga has `status` (and `current_step`, if given).
+
+    Replaces fixed sleeps: returns as soon as the state is reached, and fails
+    with the last observed state after `timeout` seconds.
+    """
+    from natsaga.core.models import SagaState
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        async with session_factory() as session:
+            state = await session.get(SagaState, saga_id)
+        if (
+            state is not None
+            and state.status == status
+            and (current_step is None or state.current_step == current_step)
+        ):
+            return state
+        if loop.time() > deadline:
+            raise AssertionError(
+                f"saga {saga_id} did not reach status={status!r} "
+                f"current_step={current_step} within {timeout}s; last state: {state!r}"
+            )
+        await asyncio.sleep(0.05)

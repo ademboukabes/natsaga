@@ -30,7 +30,6 @@ and that calling start() a second time with the same saga_id is rejected
 atomically instead of dispatching a second command.
 """
 
-import asyncio
 import uuid
 from typing import Any
 
@@ -87,9 +86,7 @@ async def test_crash_recovery_no_duplicate_command(
     orch2 = SagaOrchestrator(session_factory)
     orch2.register(ThreeStepSaga)
 
-    # The relay has published step 0's command. The microservice responds success.
-    await asyncio.sleep(0.5)
-
+    # The microservice responds success to step 0's command.
     await orch2.on_step_success(
         saga_id,
         step_index=0,

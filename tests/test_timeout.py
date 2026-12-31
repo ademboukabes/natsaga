@@ -19,7 +19,6 @@ timeout_seconds=2, distinct from ThreeStepSaga. This avoids interfering with
 other tests that share ThreeStepSaga's registered consumers.
 """
 
-import asyncio
 import uuid
 from typing import Any
 
@@ -32,6 +31,8 @@ from natsaga.core.saga import Saga
 from natsaga.core.step import Step
 from natsaga.orchestrator import SagaOrchestrator
 from natsaga.timeout_checker import TimeoutChecker
+
+from .conftest import wait_for_saga
 
 
 class ShortTimeoutSaga(Saga):
@@ -87,8 +88,8 @@ async def test_step_timeout_triggers_compensation(
     )
     await checker.start()
 
-    # Wait long enough for: step timeout (2s) + at least 2 poll ticks (2s) + buffer (1s)
-    await asyncio.sleep(5.5)
+    # Step timeout is 2s; the checker polls every 1s.
+    await wait_for_saga(session_factory, saga_id, status="failed", timeout=10)
     await checker.stop()
 
     async with session_factory() as session:
@@ -163,29 +164,28 @@ async def test_compensation_timeout_triggers_failure(
     listener = listener_factory(timeout_orchestrator)
     await listener.subscribe_all()
 
-    async with session_factory() as session:
-        saga_id = await timeout_orchestrator.start(
-            TwoStepTimeoutSaga,
-            payload={"test": "timeout_compensation"},
-        )
+    saga_id = await timeout_orchestrator.start(
+        TwoStepTimeoutSaga,
+        payload={"test": "timeout_compensation"},
+    )
 
     # 1. Step 0 succeeds.
-    await asyncio.sleep(0.5)
     body = {"outcome": "success"}
     await nats_client.publish(
         f"payment.reserve.timeout_test.response.{saga_id}.0", json.dumps(body).encode()
     )
 
+    await wait_for_saga(session_factory, saga_id, status="running", current_step=1)
+
     # 2. Step 1 fails. This triggers compensation for Step 0.
-    await asyncio.sleep(0.5)
     body = {"outcome": "failure"}
     await nats_client.publish(
         f"inventory.reserve.timeout_test.response.{saga_id}.1", json.dumps(body).encode()
     )
 
     # 3. Wait for the compensation command to be dispatched.
-    await asyncio.sleep(0.5)
-    
+    await wait_for_saga(session_factory, saga_id, status="compensating", current_step=0)
+
     # 4. Now, the saga is in 'compensating' state waiting for payment.release.
     # But we will NOT publish a response. Instead, we let the timeout pass.
     # We forcefully backdate the step_deadline so the checker finds it immediately.
@@ -210,7 +210,7 @@ async def test_compensation_timeout_triggers_failure(
     )
     # The checker should fetch the 'compensating' saga and call on_compensation_failure.
     await checker.start()
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="compensation_failed")
     await checker.stop()
 
     # 6. Verify the saga reached compensation_failed.
