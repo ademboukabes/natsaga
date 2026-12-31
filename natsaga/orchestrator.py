@@ -45,11 +45,11 @@ as a Prometheus metric for human intervention.
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from nats_outbox.core.outbox import OutboxTransaction, outbox_transaction
-from sqlalchemy import select, update
+from sqlalchemy import Interval, func, select, type_coerce, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .core.models import SagaState, SagaStepLog
@@ -68,11 +68,15 @@ def _deterministic_event_id(
     saga_id: uuid.UUID,
     step_index: int,
     direction: str,
+    attempt: int = 0,
 ) -> uuid.UUID:
     """
     Produce a deterministic UUID v5 for the outbox event that dispatches a step.
 
-    Inputs: (saga_id, step_index, direction)
+    Inputs: (saga_id, step_index, direction[, attempt]). attempt 0 — the normal
+    execution — keeps the original 3-part name, so ids are stable across
+    versions; an operator retry (attempt >= 1) gets a distinct id, otherwise
+    JetStream would deduplicate the retried command away.
     Namespace: uuid.NAMESPACE_URL (stable, well-known, cross-process)
 
     This UUID is passed as event_id= to outbox_transaction.publish_event().
@@ -86,6 +90,8 @@ def _deterministic_event_id(
     for its own idempotency.
     """
     name = f"{saga_id}:{step_index}:{direction}"
+    if attempt:
+        name += f":{attempt}"
     return uuid.uuid5(uuid.NAMESPACE_URL, name)
 
 
@@ -290,20 +296,20 @@ class SagaOrchestrator:
         _saga_id = saga_id if saga_id is not None else uuid.uuid4()
 
         if session is not None:
-            deadline = await self._start_in_session(session, saga_cls, payload, _saga_id)
+            await self._start_in_session(session, saga_cls, payload, _saga_id)
         else:
             async with self._session_factory() as own_session:
-                deadline = await self._start_in_session(own_session, saga_cls, payload, _saga_id)
+                await self._start_in_session(own_session, saga_cls, payload, _saga_id)
 
         if self._metrics is not None:
             self._metrics.started_total.labels(saga_type=saga_type).inc()
 
         logger.info(
-            "Saga started: saga_id=%s type=%r first_step=%r deadline=%s",
+            "Saga started: saga_id=%s type=%r first_step=%r timeout=%ds",
             _saga_id,
             saga_type,
             saga_cls.step_at(0).name,
-            deadline.isoformat(),
+            saga_cls.step_at(0).timeout_seconds,
         )
         return _saga_id
 
@@ -313,7 +319,7 @@ class SagaOrchestrator:
         saga_cls: type[Saga],
         payload: dict[str, Any],
         saga_id: uuid.UUID,
-    ) -> datetime:
+    ) -> None:
         """Insert the saga row and dispatch step 0 inside one outbox transaction."""
         async with outbox_transaction(session) as tx:
             state = SagaState(
@@ -325,7 +331,7 @@ class SagaOrchestrator:
                 context={},
             )
             tx.add(state)
-            return self._dispatch(tx, state, saga_cls, 0, FORWARD, {})
+            self._dispatch(tx, state, saga_cls, 0, FORWARD, {})
 
     # ── On Step Success ───────────────────────────────────────────────────────
 
@@ -390,18 +396,16 @@ class SagaOrchestrator:
             else:
                 next_index = step_index + 1
                 next_step = saga_cls.step_at(next_index)
-                deadline = self._dispatch(
-                    tx, state, saga_cls, next_index, FORWARD, new_context
-                )
+                self._dispatch(tx, state, saga_cls, next_index, FORWARD, new_context)
                 transition = _Transition(state.saga_type, step.name, FORWARD, duration)
                 logger.info(
-                    "Saga advanced: saga_id=%s step %d→%d (%r→%r) deadline=%s",
+                    "Saga advanced: saga_id=%s step %d→%d (%r→%r) timeout=%ds",
                     saga_id,
                     step_index,
                     next_index,
                     step.name,
                     next_step.name,
-                    deadline.isoformat(),
+                    next_step.timeout_seconds,
                 )
 
         self._emit(transition)
@@ -597,6 +601,68 @@ class SagaOrchestrator:
             truncated_error[:200],
         )
 
+    # ── Operator actions ──────────────────────────────────────────────────────
+
+    async def retry_compensation(self, saga_id: uuid.UUID) -> int:
+        """
+        Re-dispatch the failed compensation of a saga in 'compensation_failed'.
+
+        Use after fixing the cause of the failure (e.g. the downstream service
+        is back up). The saga returns to 'compensating' and the compensation of
+        its current step is sent again as a new attempt, with its own event id
+        (so JetStream does not deduplicate it) and its own step log row (so the
+        earlier failure stays in the audit trail). The remaining compensations
+        then continue as usual.
+
+        Returns the attempt number dispatched (1 for the first retry).
+
+        Raises
+        ------
+        LookupError
+            If the saga does not exist.
+        ValueError
+            If the saga is not in 'compensation_failed'.
+
+        Note: the response subject carries no attempt number, so a very late
+        response to an earlier attempt is applied to the current one.
+        """
+        async with self._session_factory() as session, outbox_transaction(session) as tx:
+            state = await session.scalar(
+                select(SagaState).where(SagaState.id == saga_id).with_for_update()
+            )
+            if state is None:
+                raise LookupError(f"Saga {saga_id} not found.")
+            if state.status != "compensation_failed":
+                raise ValueError(
+                    f"Saga {saga_id} is {state.status!r}; only 'compensation_failed' "
+                    "sagas can be retried."
+                )
+
+            saga_cls = self._get_saga_cls(state.saga_type)
+            previous = await session.scalar(
+                select(func.max(SagaStepLog.attempt)).where(
+                    SagaStepLog.saga_id == saga_id,
+                    SagaStepLog.step_index == state.current_step,
+                    SagaStepLog.direction == COMPENSATE,
+                )
+            )
+            attempt = (previous or 0) + 1
+
+            state.status = "compensating"
+            self._dispatch(
+                tx, state, saga_cls, state.current_step, COMPENSATE, state.context,
+                attempt=attempt,
+            )
+            step_index = state.current_step
+
+        logger.warning(
+            "Compensation retried by operator: saga_id=%s step=%d attempt=%d",
+            saga_id,
+            step_index,
+            attempt,
+        )
+        return attempt
+
     # ── Internals ─────────────────────────────────────────────────────────────
 
     async def _lock_if_expected(
@@ -645,32 +711,37 @@ class SagaOrchestrator:
         error: str | None,
     ) -> float | None:
         """
-        Record the final outcome on the step's log row, in a single
-        UPDATE ... RETURNING round trip.
+        Record the final outcome on the step's pending log row (the current
+        attempt), in a single UPDATE ... RETURNING round trip.
 
-        Returns the step duration in seconds, or None if the row is missing.
+        Both timestamps come from the database clock, so the duration is not
+        skewed when dispatch and response run on different machines.
+
+        Returns the step duration in seconds, or None if no pending row exists.
         """
-        finished_at = datetime.now(tz=UTC)
-        started_at = await session.scalar(
+        duration = await session.scalar(
             update(SagaStepLog)
             .where(
                 SagaStepLog.saga_id == saga_id,
                 SagaStepLog.step_index == step_index,
                 SagaStepLog.direction == direction,
+                SagaStepLog.outcome == "pending",
             )
-            .values(outcome=outcome, error=error, finished_at=finished_at)
-            .returning(SagaStepLog.started_at)
+            .values(outcome=outcome, error=error, finished_at=func.now())
+            .returning(
+                type_coerce(SagaStepLog.finished_at - SagaStepLog.started_at, Interval())
+            )
             .execution_options(synchronize_session=False)
         )
-        if started_at is None:
+        if duration is None:
             logger.warning(
-                "No saga_step_log row for saga_id=%s step=%d direction=%s.",
+                "No pending saga_step_log row for saga_id=%s step=%d direction=%s.",
                 saga_id,
                 step_index,
                 direction,
             )
             return None
-        return (finished_at - started_at).total_seconds()
+        return duration.total_seconds()
 
     def _dispatch(
         self,
@@ -680,21 +751,23 @@ class SagaOrchestrator:
         index: int,
         direction: str,
         context: dict[str, Any],
-    ) -> datetime:
+        *,
+        attempt: int = 0,
+    ) -> None:
         """
         Point the saga at step `index`, log the attempt as pending, and stage
         its command (action or compensation) in the current outbox transaction.
 
-        Returns the new step deadline. Does not open a transaction.
+        The deadline and started_at are computed by the database (now()), so
+        every worker compares deadlines against the same clock regardless of
+        the machine it runs on. Does not open a transaction.
         """
         step = saga_cls.step_at(index)
-        now = datetime.now(tz=UTC)
-        deadline = now + timedelta(seconds=step.timeout_seconds)
-        event_id = _deterministic_event_id(state.id, index, direction)
+        event_id = _deterministic_event_id(state.id, index, direction, attempt)
         subject = step.action_subject if direction == FORWARD else step.compensation_subject
 
         state.current_step = index
-        state.step_deadline = deadline
+        state.step_deadline = func.now() + timedelta(seconds=step.timeout_seconds)
 
         tx.add(
             SagaStepLog(
@@ -702,10 +775,10 @@ class SagaOrchestrator:
                 step_index=index,
                 step_name=step.name,
                 direction=direction,
+                attempt=attempt,
                 outcome="pending",
                 error=None,
                 event_id=event_id,
-                started_at=now,
                 finished_at=None,
             )
         )
@@ -715,6 +788,7 @@ class SagaOrchestrator:
                 "saga_id": str(state.id),
                 "step_index": index,
                 "step_name": step.name,
+                "attempt": attempt,
                 "saga_payload": state.payload,
                 "saga_context": context,
             },
@@ -725,13 +799,13 @@ class SagaOrchestrator:
 
         if direction == COMPENSATE:
             logger.info(
-                "Compensation dispatched: saga_id=%s step=%d (%r) deadline=%s",
+                "Compensation dispatched: saga_id=%s step=%d (%r) attempt=%d timeout=%ds",
                 state.id,
                 index,
                 step.name,
-                deadline.isoformat(),
+                attempt,
+                step.timeout_seconds,
             )
-        return deadline
 
     def _emit(self, transition: _Transition | None) -> None:
         """Report a committed transition to Prometheus, if metrics are configured."""

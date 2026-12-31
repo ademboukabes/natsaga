@@ -14,7 +14,7 @@ Distributed transactions across microservices, without a distributed transaction
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Typed: strict](https://img.shields.io/badge/typing-strict%20mypy%20%2B%20pyright-informational)](pyrightconfig.json)
 
-[The Problem](#the-problem) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Guarantees](#guarantees) · [Integration Contract](#integration-contract) · [Roadmap](#roadmap)
+[The Problem](#the-problem) · [Quick Start](#quick-start) · [Example](examples/order_saga) · [Architecture](#architecture) · [Guarantees](#guarantees) · [Integration Contract](#integration-contract) · [Operations](#operations) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -155,6 +155,8 @@ The `nats-outbox` relay is required: without it, saga commands are committed to
 
 If `reserve_inventory` fails, `natsaga` automatically publishes to `payment.release` — no manual rollback code required.
 
+> **Try it end to end:** [`examples/order_saga`](examples/order_saga) runs the whole system (Postgres, NATS, relay, listener, timeout checker, three fake services) with one `docker compose up` and includes a throughput benchmark.
+
 ## Architecture
 
 ### End-to-end flow
@@ -243,7 +245,7 @@ outcome=success           outcome=success
 
 ### Scaling
 
-- **Listener** — all instances of one application share a single durable pull consumer (`--consumer-name`, default `natsaga`), so you can run as many as you need: JetStream spreads messages across them. Each instance fetches up to `--batch-size` messages (default 32) and processes them concurrently; keep it at or below your database pool size. Responses for the same saga are serialized by the row lock, so concurrency is safe. Requires NATS server ≥ 2.10 (`filter_subjects`).
+- **Listener** — all instances of one application share a single durable pull consumer (`--consumer-name`, default `natsaga`), so you can run as many as you need: JetStream spreads messages across them. Each instance keeps up to `--batch-size` messages (default 32) in flight as a pipeline — a finished message's slot is refilled immediately, so one slow message never holds up the rest; give each listener a pool of at least that size, and keep the sum of all pools under Postgres `max_connections`. Responses for the same saga are serialized by the row lock, so concurrency is safe. Requires NATS server ≥ 2.10 (`filter_subjects`).
 - **Timeout checker** — one instance is enough. It drains a backlog in consecutive batches instead of one batch per poll interval. Extra instances are safe but redundant.
 - **Shared database or stream** — the checker only handles saga types registered on its orchestrator, so several applications can share the saga tables. Applications that share a response stream must use different `--consumer-name` values.
 
@@ -283,7 +285,7 @@ Stated precisely — not as marketing claims, but as what is actually tested:
 - **At-least-once command delivery**, inherited from `nats-outbox`, deduplicated within JetStream's configured dedup window via a deterministic `Nats-Msg-Id`.
 - **No duplicate step execution on orchestrator crash-restart.** Each command's `event_id` is a UUID v5 derived from `(saga_id, step_index, direction)` — deterministic and stable across processes, so a restarted orchestrator recognizes work already in flight instead of re-dispatching it.
 - **No double state advancement on concurrent or duplicate responses.** State transitions are guarded by `SELECT ... FOR UPDATE` followed by a status/step check inside the same transaction — a second, duplicate, or racing response is a verified no-op, not a best-effort one.
-- **No silently stuck sagas.** Every step declares a mandatory `timeout_seconds`; there is no default that lets a step wait forever.
+- **No silently stuck sagas.** Every step declares a mandatory `timeout_seconds`; there is no default that lets a step wait forever. Deadlines are set and checked with the database clock, so clock skew between machines cannot fire a timeout early or late.
 - **No silent compensation failures.** If a compensating action itself fails or times out, the saga enters a terminal `compensation_failed` state, logs at `ERROR`, and (with `metrics=SagaMetrics()`) increments `saga_compensation_failed_total` — it does not retry silently forever, and it does not pretend to have succeeded.
 - **Responses are routed by subject, not by state.** A forward response can only ever drive the forward path, and a compensation response the compensation path.
 
@@ -354,6 +356,21 @@ Metrics are recorded when the orchestrator is created with `metrics=SagaMetrics(
 | `saga_compensation_failed_total{saga_type}` | Counter | **Page someone** — a compensation itself failed |
 | `saga_step_duration_seconds{saga_type,step_name,direction}` | Histogram | Time spent per step, forward or compensating |
 
+## Operations
+
+Inspect sagas and act on stuck ones from the CLI (or programmatically with `natsaga.admin.SagaAdmin`):
+
+```bash
+natsaga saga list --app myapp.main:orchestrator --status compensation_failed
+natsaga saga list --app myapp.main:orchestrator --status running --stale-minutes 60
+natsaga saga show <saga_id> --app myapp.main:orchestrator            # state + full step log
+natsaga saga retry-compensation <saga_id> --app myapp.main:orchestrator
+```
+
+`retry-compensation` (or `await orchestrator.retry_compensation(saga_id)`) is the recovery path for `compensation_failed`: once the cause is fixed, it puts the saga back in `compensating` and re-sends the failed compensation as a new **attempt** — with its own event id, so JetStream does not deduplicate it, and its own step log row, so the original failure stays in the audit trail. The remaining compensations then continue normally. Commands carry an `attempt` field (0 except for retries) that services can use for idempotency.
+
+All add `--json` for scripting.
+
 ## Schema Setup
 
 `natsaga` does not ship its own Alembic migrations — as a library, embedding one would conflict with your application's own migration history. It exposes the SQLAlchemy `Base` (`SagaState`, `SagaStepLog`), so your own `alembic revision --autogenerate` detects the tables automatically. A plain [`migrations/schema.sql`](migrations/schema.sql) is provided for non-SQLAlchemy setups.
@@ -385,15 +402,21 @@ Integration coverage includes: happy path, failure-triggered compensation, timeo
 
 - [x] **V1** — Orchestration-based sagas, atomic transitions via `nats-outbox`, mandatory timeouts, audit log, Prometheus metrics
 - [ ] LISTEN/NOTIFY-based timeout detection (sub-second, vs. today's 5s poll)
+- [x] Operator retry of failed compensations (`natsaga saga retry-compensation`)
 - [ ] Automatic, bounded retry of failed compensations
 - [ ] Parallel step groups (fan-out/fan-in)
 - [ ] Choreography-based saga variant
 
 ## Upgrading from 0.2.0
 
-**Database.** The step log now records `pending` and `timeout` outcomes, the timeout index covers compensating sagas, and the redundant `idx_step_log_saga` index is gone (the unique constraint's index serves the same queries). If you created the tables from 0.2.0 (or from its `schema.sql`), apply:
+**Database.** The step log now records `pending` and `timeout` outcomes and an `attempt` number, the timeout index covers compensating sagas, and the redundant `idx_step_log_saga` index is gone (the unique constraint's index serves the same queries). If you created the tables from 0.2.0 (or from its `schema.sql`), apply:
 
 ```sql
+ALTER TABLE saga_step_log ADD COLUMN attempt SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE saga_step_log DROP CONSTRAINT uq_step_log_attempt;
+ALTER TABLE saga_step_log ADD CONSTRAINT uq_step_log_attempt
+    UNIQUE (saga_id, step_index, direction, attempt);
+
 ALTER TABLE saga_step_log DROP CONSTRAINT chk_step_outcome;
 ALTER TABLE saga_step_log ADD CONSTRAINT chk_step_outcome
     CHECK (outcome IN ('pending', 'success', 'failure', 'timeout')) NOT VALID;
@@ -410,6 +433,10 @@ DROP INDEX CONCURRENTLY IF EXISTS idx_step_log_saga;  -- optional, saves write o
 **JetStream.** The listener no longer creates one push consumer per subject (`natsaga_payment_reserve`, …) but a single pull consumer (`natsaga`). Stop the old listeners, delete the old `natsaga_*` consumers, then start the new version. On first start the new consumer reads the responses still retained in the stream; already-applied ones are no-ops thanks to the state guard, so expect a short burst, not duplicate effects.
 
 **API.** `SagaListener.start()` replaces `subscribe_all()` (kept as an alias). `start()` raises `KeyError` for a saga class that was not registered.
+
+**Deploy order.** Apply the SQL above first (0.3.0 writes the `attempt` column), then stop the 0.2.0 listeners and deploy 0.3.0 everywhere. Don't run 0.2.0 and 0.3.0 listeners side by side: they use different consumers and would both process responses.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
 ## License
 

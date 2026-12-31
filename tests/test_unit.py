@@ -19,7 +19,7 @@ from natsaga.core.saga import Saga
 from natsaga.core.step import Step
 from natsaga.listener import SagaListener, _parse_subject
 from natsaga.observability import SagaMetrics
-from natsaga.orchestrator import SagaOrchestrator, _Transition
+from natsaga.orchestrator import SagaOrchestrator, _deterministic_event_id, _Transition
 from natsaga.timeout_checker import TimeoutChecker
 
 # ── Fakes ─────────────────────────────────────────────────────────────────────
@@ -395,9 +395,7 @@ class _StubChecker(TimeoutChecker):
 
 
 def _rows(n: int) -> list[Any]:
-    from datetime import UTC, datetime
-
-    return [(uuid.uuid4(), 0, "running", "t", datetime.now(tz=UTC)) for _ in range(n)]
+    return [(uuid.uuid4(), 0, "running", "t", 1.0) for _ in range(n)]
 
 
 async def test_checker_drains_full_batches_without_waiting() -> None:
@@ -428,3 +426,42 @@ async def test_checker_does_not_leak_waiter_tasks() -> None:
     waiters = [t for t in asyncio.all_tasks() if "Event.wait" in repr(t.get_coro())]
     await checker.stop()
     assert len(waiters) <= 1, f"{len(waiters)} leaked Event.wait tasks after ~30 ticks"
+
+
+# ── Event ids ────────────────────────────────────────────────────────────────
+
+
+def test_event_id_attempt_zero_is_stable_across_versions() -> None:
+    sid = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    # Same name as before attempts existed: in-flight commands keep their id.
+    expected = uuid.uuid5(uuid.NAMESPACE_URL, f"{sid}:0:compensate")
+    assert _deterministic_event_id(sid, 0, "compensate") == expected
+    assert _deterministic_event_id(sid, 0, "compensate", 0) == expected
+
+
+def test_event_id_differs_per_retry_attempt() -> None:
+    sid = uuid.uuid4()
+    ids = {_deterministic_event_id(sid, 0, "compensate", n) for n in range(4)}
+    assert len(ids) == 4
+
+
+# ── CLI argument handling (no database) ──────────────────────────────────────
+
+
+@pytest.mark.parametrize("path", ["nocolon", ":attr", "module:", "a:b:c"])
+def test_cli_rejects_malformed_app_path(path: str) -> None:
+    import typer
+
+    from natsaga.cli import load_orchestrator
+
+    with pytest.raises(typer.Exit):
+        load_orchestrator(path)
+
+
+def test_cli_rejects_non_orchestrator_attribute() -> None:
+    import typer
+
+    from natsaga.cli import load_orchestrator
+
+    with pytest.raises(typer.Exit):
+        load_orchestrator("json:dumps")

@@ -325,16 +325,18 @@ class SagaStepLog(Base):
             "outcome IN ('pending', 'success', 'failure', 'timeout')",
             name="chk_step_outcome",
         ),
-        # ── Uniqueness: prevent duplicate log entries ─────────────────────────
-        # A (saga_id, step_index, direction) combination should appear at most
-        # once in V1 (no retries within a step). Enforced here to catch
-        # bugs in the orchestrator logic early. Its backing index also serves
-        # the orchestrator's per-step lookups and the investigation query
-        # above (leading saga_id column) — no separate index is needed.
+        # ── Uniqueness: one row per attempt ──────────────────────────────────
+        # (saga_id, step_index, direction, attempt) appears at most once.
+        # attempt is 0 for the normal execution and increments only when an
+        # operator retries a failed compensation. Enforced here to catch bugs
+        # in the orchestrator logic early. Its backing index also serves the
+        # orchestrator's per-step lookups and the investigation query above
+        # (leading saga_id column) — no separate index is needed.
         UniqueConstraint(
             "saga_id",
             "step_index",
             "direction",
+            "attempt",
             name="uq_step_log_attempt",
         ),
     )
@@ -378,6 +380,17 @@ class SagaStepLog(Base):
         Text,
         nullable=False,
         comment="'forward' for the normal action, 'compensate' for the rollback.",
+    )
+    attempt: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment=(
+            "0 for the normal execution; incremented each time an operator "
+            "retries a failed compensation (SagaOrchestrator.retry_compensation). "
+            "Earlier attempts are kept, so the log shows every failure."
+        ),
     )
 
     # ── Outcome ──────────────────────────────────────────────────────────────

@@ -63,9 +63,10 @@ registered subject (``filter_subjects``, NATS server >= 2.10). Consequences:
 
 - Horizontal scaling: any number of listener processes can share the same
   consumer; JetStream spreads messages across them.
-- Throughput: messages are fetched in batches and processed concurrently
-  (bounded by ``batch_size``). Responses for the same saga are serialized by
-  the orchestrator's row lock, so concurrency is safe.
+- Throughput: up to ``batch_size`` messages are processed concurrently, as a
+  pipeline (a finished message's slot is refilled immediately). Responses for
+  the same saga are serialized by the orchestrator's row lock, so concurrency
+  is safe.
 - The consumer is created or updated on start, so registering a new saga type
   only requires restarting the listener.
 
@@ -120,7 +121,7 @@ class SagaListener:
 
         await listener.start()      # create/update the consumer, begin consuming
         ...
-        await listener.stop()       # finish the in-flight batch, then stop
+        await listener.stop()       # finish in-flight messages, then stop
 
     Or, as the main coroutine of a worker process::
 
@@ -157,15 +158,16 @@ class SagaListener:
             different names. Default: "natsaga".
         ack_wait_seconds:
             How long JetStream waits before re-delivering an un-ACK'd message.
-            Must be longer than processing one batch. Default: 30s.
+            Must be longer than processing one message, including waiting for
+            a database connection. Default: 30s.
         max_deliver:
             Maximum delivery attempts per message before JetStream gives up
             (a MAX_DELIVERIES advisory is emitted). Default: 10. -1 = unlimited.
         nak_delay_seconds:
             Delay before redelivery of a message NAK'd after an unexpected error.
         batch_size:
-            Messages fetched per request, processed concurrently. Keep it at or
-            below your database pool size. Default: 32.
+            Maximum messages processed concurrently by this listener. Keep it at
+            or below the database pool size. Default: 32.
         fetch_timeout_seconds:
             How long one fetch request waits for messages. Default: 5s.
         """
@@ -184,7 +186,7 @@ class SagaListener:
         self._directions: dict[str, str] = {}
         self._psub: Any = None
         self._task: asyncio.Task[None] | None = None
-        self._inflight: asyncio.Future[Any] | None = None
+        self._inflight: set[asyncio.Task[None]] = set()
         self._stop_event = asyncio.Event()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -242,8 +244,8 @@ class SagaListener:
 
     async def stop(self) -> None:
         """
-        Stop consuming. The batch being processed (if any) is allowed to finish,
-        so its messages are acknowledged instead of waiting for redelivery.
+        Stop consuming. Messages already being processed are allowed to finish,
+        so they are acknowledged instead of waiting for redelivery.
         Safe to call multiple times.
         """
         self._stop_event.set()
@@ -252,10 +254,8 @@ class SagaListener:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        if self._inflight is not None:
-            with contextlib.suppress(Exception):
-                await self._inflight
-            self._inflight = None
+        if self._inflight:
+            await asyncio.gather(*self._inflight, return_exceptions=True)
         if self._psub is not None:
             with contextlib.suppress(Exception):
                 await self._psub.unsubscribe()
@@ -276,10 +276,20 @@ class SagaListener:
     # ── Consume loop ──────────────────────────────────────────────────────────
 
     async def _loop(self) -> None:
-        """Fetch batches until stopped; each batch is processed concurrently."""
+        """
+        Keep up to batch_size messages in flight until stopped.
+
+        A pipeline, not a batch barrier: as soon as one message is settled its
+        slot is refilled by the next fetch, so one slow message never holds up
+        the others.
+        """
         while not self._stop_event.is_set():
+            free = self._batch_size - len(self._inflight)
+            if free <= 0:
+                await asyncio.wait(self._inflight, return_when=asyncio.FIRST_COMPLETED)
+                continue
             try:
-                msgs = await self._psub.fetch(self._batch_size, timeout=self._fetch_timeout)
+                msgs = await self._psub.fetch(free, timeout=self._fetch_timeout)
             except nats.errors.TimeoutError:
                 continue  # no messages within fetch_timeout — poll again
             except asyncio.CancelledError:
@@ -289,13 +299,12 @@ class SagaListener:
                 await asyncio.sleep(1.0)
                 continue
 
-            # Shielded so that stop() cancelling the loop never interrupts a
-            # batch mid-transaction; stop() awaits it instead.
-            self._inflight = asyncio.ensure_future(
-                asyncio.gather(*(self._handle_message(m) for m in msgs))
-            )
-            await asyncio.shield(self._inflight)
-            self._inflight = None
+            for msg in msgs:
+                # Separate tasks: stop() cancelling this loop never interrupts a
+                # message mid-transaction; stop() waits for them instead.
+                task = asyncio.create_task(self._handle_message(msg))
+                self._inflight.add(task)
+                task.add_done_callback(self._inflight.discard)
 
     async def _handle_message(self, msg: Msg) -> None:
         """

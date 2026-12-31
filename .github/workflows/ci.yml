@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: Lint & Type Check
@@ -25,7 +29,7 @@ jobs:
           pip install -e ".[all,dev]"
 
       - name: Lint with ruff
-        run: ruff check natsaga/ tests/
+        run: ruff check natsaga/ tests/ examples/
 
       - name: Type check with mypy
         run: mypy --strict natsaga/
@@ -33,21 +37,22 @@ jobs:
       - name: Type check with pyright
         run: pyright
 
-      - name: Unit tests
-        run: pytest tests/ -v -m "not integration"
-
   test:
-    name: Integration Tests
+    name: Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    # Docker-in-Docker: testcontainers spins up real Postgres + NATS containers.
-    # The GitHub Actions runner has Docker available by default on ubuntu-latest.
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    # testcontainers starts real Postgres + NATS containers; Docker is available
+    # on ubuntu-latest runners.
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
 
       - name: Install dependencies
@@ -55,8 +60,5 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
 
-      - name: Run integration tests
-        run: |
-          # testcontainers pulls Postgres and NATS JetStream images automatically.
-          # Tests require no pre-started services — containers are managed per-session.
-          pytest tests/ -v -m integration --timeout=120
+      - name: Run unit and integration tests
+        run: pytest tests/ -v --timeout=120
