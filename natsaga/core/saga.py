@@ -73,6 +73,9 @@ class Saga(ABC):
     saga_type when resuming after a crash.
     """
 
+    _natsaga_steps: ClassVar[tuple[Step, ...]]
+    """Per-class cache of steps(), set by validate(). Internal."""
+
     saga_type: ClassVar[str]
     """
     Unique identifier for this saga definition.
@@ -102,28 +105,55 @@ class Saga(ABC):
           - saga_type is not set or empty.
           - steps() returns an empty list.
           - Any two steps share the same name.
+          - A subject is used both as an action and as a compensation subject
+            (the listener could not tell which direction a response belongs to).
 
-        Called automatically by SagaOrchestrator.register().
+        Called automatically by SagaOrchestrator.register(). Also (re)builds the
+        cached step list used by step_at() / num_steps().
         """
         if not getattr(cls, "saga_type", None):
             raise ValueError(
                 f"Saga subclass {cls.__name__!r} must define a non-empty saga_type."
             )
 
-        step_list = cls.steps()
+        step_list = tuple(cls.steps())
         if not step_list:
             raise ValueError(
                 f"Saga {cls.saga_type!r} ({cls.__name__}) must define at least one step."
             )
 
         names = [s.name for s in step_list]
-        seen: set[str] = set()
-        duplicates = [n for n in names if n in seen or seen.add(n)]  # type: ignore[func-returns-value]
+        duplicates = sorted({n for n in names if names.count(n) > 1})
         if duplicates:
             raise ValueError(
                 f"Saga {cls.saga_type!r}: duplicate step names: {duplicates}. "
                 "Each step name must be unique within a saga."
             )
+
+        both = {s.action_subject for s in step_list} & {
+            s.compensation_subject for s in step_list
+        }
+        if both:
+            raise ValueError(
+                f"Saga {cls.saga_type!r}: subjects used both as action and "
+                f"compensation: {sorted(both)}. Use distinct subjects."
+            )
+
+        cls._natsaga_steps = step_list
+
+    @classmethod
+    def step_list(cls) -> tuple[Step, ...]:
+        """
+        The saga's steps, computed once and cached per class.
+
+        steps() is user code and may build new Step objects on every call; the
+        orchestrator looks steps up on every transition, so it uses this cache.
+        """
+        cached = cls.__dict__.get("_natsaga_steps")
+        if cached is None:
+            cls.validate()
+            cached = cls.__dict__["_natsaga_steps"]
+        return cached  # type: ignore[no-any-return]
 
     @classmethod
     def step_at(cls, index: int) -> Step:
@@ -133,7 +163,7 @@ class Saga(ABC):
         Raises IndexError if index is out of range (caller bug — the orchestrator
         always validates step indices against the saga definition).
         """
-        step_list = cls.steps()
+        step_list = cls.step_list()
         if index < 0 or index >= len(step_list):
             raise IndexError(
                 f"Saga {cls.saga_type!r}: step index {index} out of range "
@@ -144,4 +174,4 @@ class Saga(ABC):
     @classmethod
     def num_steps(cls) -> int:
         """Return the total number of steps in this saga."""
-        return len(cls.steps())
+        return len(cls.step_list())
