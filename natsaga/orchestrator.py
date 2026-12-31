@@ -49,7 +49,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from nats_outbox.core.outbox import OutboxTransaction, outbox_transaction
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .core.models import SagaState, SagaStepLog
@@ -153,6 +153,8 @@ class SagaOrchestrator:
         self._session_factory = session_factory
         self._metrics = metrics
         self._registry: dict[str, type[Saga]] = {}
+        # Command subject → direction it serves, across all registered sagas.
+        self._directions: dict[str, str] = {}
 
     # ── Public accessors ─────────────────────────────────────────────────────
 
@@ -164,6 +166,16 @@ class SagaOrchestrator:
     def registered_sagas(self) -> list[type[Saga]]:
         """All registered Saga subclasses, in registration order."""
         return list(self._registry.values())
+
+    def subject_directions(self) -> dict[str, str]:
+        """
+        Map every registered command subject to the direction it serves
+        (FORWARD for action subjects, COMPENSATE for compensation subjects).
+
+        Responses arrive on "{subject}.response.{saga_id}.{step_index}"; this
+        mapping is how the listener knows which handler a response belongs to.
+        """
+        return dict(self._directions)
 
     # ── Registration ─────────────────────────────────────────────────────────
 
@@ -189,7 +201,25 @@ class SagaOrchestrator:
                 f"new class: {saga_cls.__name__!r}). "
                 "saga_type must be unique across all registered Saga subclasses."
             )
+
+        new_directions: dict[str, str] = {}
+        for step in saga_cls.step_list():
+            new_directions[step.action_subject] = FORWARD
+            new_directions[step.compensation_subject] = COMPENSATE
+        conflicts = sorted(
+            subject
+            for subject, direction in new_directions.items()
+            if self._directions.get(subject, direction) != direction
+        )
+        if conflicts:
+            raise ValueError(
+                f"Saga {saga_cls.saga_type!r}: subjects {conflicts} are already used "
+                "in the opposite direction (action vs compensation) by another "
+                "registered saga. A subject must serve a single direction."
+            )
+
         self._registry[saga_cls.saga_type] = saga_cls
+        self._directions.update(new_directions)
         logger.info(
             "Registered saga type %r (%d steps)",
             saga_cls.saga_type,
@@ -266,12 +296,12 @@ class SagaOrchestrator:
                 deadline = await self._start_in_session(own_session, saga_cls, payload, _saga_id)
 
         if self._metrics is not None:
-            self._metrics.started_total.labels(saga_type=saga_cls.saga_type).inc()
+            self._metrics.started_total.labels(saga_type=saga_type).inc()
 
         logger.info(
             "Saga started: saga_id=%s type=%r first_step=%r deadline=%s",
             _saga_id,
-            saga_cls.saga_type,
+            saga_type,
             saga_cls.step_at(0).name,
             deadline.isoformat(),
         )
@@ -285,50 +315,17 @@ class SagaOrchestrator:
         saga_id: uuid.UUID,
     ) -> datetime:
         """Insert the saga row and dispatch step 0 inside one outbox transaction."""
-        first_step = saga_cls.step_at(0)
-        now = datetime.now(tz=UTC)
-        deadline = now + timedelta(seconds=first_step.timeout_seconds)
-        event_id = _deterministic_event_id(saga_id, 0, FORWARD)
-
         async with outbox_transaction(session) as tx:
-            tx.add(
-                SagaState(
-                    id=saga_id,
-                    saga_type=saga_cls.saga_type,
-                    current_step=0,
-                    status="running",
-                    payload=payload,
-                    context={},
-                    step_deadline=deadline,
-                )
+            state = SagaState(
+                id=saga_id,
+                saga_type=saga_cls.saga_type,
+                current_step=0,
+                status="running",
+                payload=payload,
+                context={},
             )
-            tx.add(
-                SagaStepLog(
-                    saga_id=saga_id,
-                    step_index=0,
-                    step_name=first_step.name,
-                    direction=FORWARD,
-                    outcome="pending",
-                    error=None,
-                    event_id=event_id,
-                    started_at=now,
-                    finished_at=None,
-                )
-            )
-            tx.publish_event(
-                subject=first_step.action_subject,
-                payload={
-                    "saga_id": str(saga_id),
-                    "step_index": 0,
-                    "step_name": first_step.name,
-                    "saga_payload": payload,
-                    "saga_context": {},
-                },
-                aggregate_id=str(saga_id),
-                aggregate_type="Saga",
-                event_id=event_id,
-            )
-        return deadline
+            tx.add(state)
+            return self._dispatch(tx, state, saga_cls, 0, FORWARD, {})
 
     # ── On Step Success ───────────────────────────────────────────────────────
 
@@ -648,19 +645,24 @@ class SagaOrchestrator:
         error: str | None,
     ) -> float | None:
         """
-        Record the final outcome on the step's log row.
+        Record the final outcome on the step's log row, in a single
+        UPDATE ... RETURNING round trip.
 
         Returns the step duration in seconds, or None if the row is missing.
         """
-        row = await session.execute(
-            select(SagaStepLog).where(
+        finished_at = datetime.now(tz=UTC)
+        started_at = await session.scalar(
+            update(SagaStepLog)
+            .where(
                 SagaStepLog.saga_id == saga_id,
                 SagaStepLog.step_index == step_index,
                 SagaStepLog.direction == direction,
             )
+            .values(outcome=outcome, error=error, finished_at=finished_at)
+            .returning(SagaStepLog.started_at)
+            .execution_options(synchronize_session=False)
         )
-        log_entry = row.scalar_one_or_none()
-        if log_entry is None:
+        if started_at is None:
             logger.warning(
                 "No saga_step_log row for saga_id=%s step=%d direction=%s.",
                 saga_id,
@@ -668,12 +670,7 @@ class SagaOrchestrator:
                 direction,
             )
             return None
-
-        finished_at = datetime.now(tz=UTC)
-        log_entry.outcome = outcome
-        log_entry.error = error
-        log_entry.finished_at = finished_at
-        return (finished_at - log_entry.started_at).total_seconds()
+        return (finished_at - started_at).total_seconds()
 
     def _dispatch(
         self,

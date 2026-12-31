@@ -43,52 +43,15 @@ metric never reports a transition that was rolled back.
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    # Imported only during type-checking (prometheus_client may not be installed).
-    # At runtime, we check _PROMETHEUS_AVAILABLE and raise ImportError if needed.
-    pass  # pyright: ignore[reportMissingImports]
-
+_prom: Any
 try:
-    from prometheus_client import (  # pyright: ignore[reportMissingImports]
-        Counter as _Counter,
-    )
-    from prometheus_client import (
-        Histogram as _Histogram,
-    )
-    from prometheus_client import (
-        start_http_server as _start_http_server,
-    )
-
-    _PROMETHEUS_AVAILABLE = True
-
-    # Expose under the canonical names for use in SagaMetrics.__init__.
-    _counter_cls: Any = _Counter
-    _histogram_cls: Any = _Histogram
-    _start_server: Any = _start_http_server
-
-except ImportError:
-    _PROMETHEUS_AVAILABLE = False
-
-    class _DummyMetric:
-        def __call__(self, *args: Any, **kwargs: Any) -> Any:
-            return self
-
-        def labels(self, *args: Any, **kwargs: Any) -> Any:
-            return self
-
-        def inc(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def observe(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-    _counter_cls = _DummyMetric()
-    _histogram_cls = _DummyMetric()
-    _start_server = _DummyMetric()
+    import prometheus_client as _prom
+except ImportError:  # optional dependency: pip install natsaga[metrics]
+    _prom = None
 
 
 class SagaMetrics:
@@ -111,7 +74,7 @@ class SagaMetrics:
     """
 
     def __init__(self, namespace: str = "saga", registry: Any = None) -> None:
-        if not _PROMETHEUS_AVAILABLE:
+        if _prom is None:
             raise ImportError(
                 "prometheus-client is not installed. "
                 "Install it with: pip install natsaga[metrics]"
@@ -119,21 +82,21 @@ class SagaMetrics:
 
         extra: dict[str, Any] = {} if registry is None else {"registry": registry}
 
-        self.started_total: Any = _counter_cls(
+        self.started_total: Any = _prom.Counter(
             f"{namespace}_started_total",
             "Total number of saga instances started.",
             ["saga_type"],
             **extra,
         )
 
-        self.completed_total: Any = _counter_cls(
+        self.completed_total: Any = _prom.Counter(
             f"{namespace}_completed_total",
             "Total number of saga instances that reached status=completed.",
             ["saga_type"],
             **extra,
         )
 
-        self.failed_total: Any = _counter_cls(
+        self.failed_total: Any = _prom.Counter(
             f"{namespace}_failed_total",
             "Total number of saga instances that reached status=failed "
             "(forward step failed, all compensations succeeded).",
@@ -141,7 +104,7 @@ class SagaMetrics:
             **extra,
         )
 
-        self.compensation_failed_total: Any = _counter_cls(
+        self.compensation_failed_total: Any = _prom.Counter(
             f"{namespace}_compensation_failed_total",
             "Total number of saga instances that reached status=compensation_failed. "
             "Non-zero value requires human intervention (V1 policy: no auto-retry).",
@@ -149,7 +112,7 @@ class SagaMetrics:
             **extra,
         )
 
-        self.step_duration_seconds: Any = _histogram_cls(
+        self.step_duration_seconds: Any = _prom.Histogram(
             f"{namespace}_step_duration_seconds",
             "Time in seconds from step command dispatch to response received. "
             "Measures end-to-end step latency including NATS roundtrip and "
@@ -177,17 +140,18 @@ async def start_metrics_server(port: int, addr: str = "") -> None:
     addr:
         Interface to bind to. Default: all interfaces.
     """
-    if not _PROMETHEUS_AVAILABLE:
+    if port == 0:
+        logger.debug("Metrics port=0, Prometheus metrics server disabled.")
+        return
+
+    if _prom is None:
         logger.warning(
             "prometheus-client not installed; metrics server not started. "
             "Install with: pip install natsaga[metrics]"
         )
         return
 
-    if port == 0:
-        logger.debug("Metrics port=0, Prometheus metrics server disabled.")
-        return
-
+    prom = _prom
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, lambda: _start_server(port, addr=addr))
+    await loop.run_in_executor(None, lambda: prom.start_http_server(port, addr=addr))
     logger.info("Prometheus metrics server started on :%d/metrics", port)
