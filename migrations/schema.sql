@@ -30,6 +30,7 @@ CREATE TABLE saga_step_log (
 	step_index SMALLINT NOT NULL, 
 	step_name TEXT NOT NULL, 
 	direction TEXT NOT NULL, 
+	attempt SMALLINT DEFAULT 0 NOT NULL, 
 	outcome TEXT NOT NULL, 
 	error TEXT, 
 	event_id UUID NOT NULL, 
@@ -38,7 +39,7 @@ CREATE TABLE saga_step_log (
 	PRIMARY KEY (id), 
 	CONSTRAINT chk_step_direction CHECK (direction IN ('forward', 'compensate')), 
 	CONSTRAINT chk_step_outcome CHECK (outcome IN ('pending', 'success', 'failure', 'timeout')), 
-	CONSTRAINT uq_step_log_attempt UNIQUE (saga_id, step_index, direction), 
+	CONSTRAINT uq_step_log_attempt UNIQUE (saga_id, step_index, direction, attempt), 
 	FOREIGN KEY(saga_id) REFERENCES saga_state (id) ON DELETE CASCADE
 );
 COMMENT ON COLUMN saga_step_log.id IS 'Sequential PK. BIGSERIAL provides strict insertion order — ORDER BY id is equivalent to chronological order for this table.';
@@ -46,6 +47,7 @@ COMMENT ON COLUMN saga_step_log.saga_id IS 'References the parent saga. Cascades
 COMMENT ON COLUMN saga_step_log.step_index IS 'Zero-indexed position of the step in the saga''s step list.';
 COMMENT ON COLUMN saga_step_log.step_name IS 'Human-readable step name from the Saga definition (e.g. ''reserve_payment'', ''reserve_inventory''). Denormalized here so the log is self-contained without joining the Saga definition.';
 COMMENT ON COLUMN saga_step_log.direction IS '''forward'' for the normal action, ''compensate'' for the rollback.';
+COMMENT ON COLUMN saga_step_log.attempt IS '0 for the normal execution; incremented each time an operator retries a failed compensation (SagaOrchestrator.retry_compensation). Earlier attempts are kept, so the log shows every failure.';
 COMMENT ON COLUMN saga_step_log.outcome IS '''pending'' while awaiting a response, then ''success'' | ''failure'' | ''timeout''.';
 COMMENT ON COLUMN saga_step_log.error IS 'Error detail for failure/timeout outcomes. NULL on success.';
 COMMENT ON COLUMN saga_step_log.event_id IS 'The outbox event_id used to dispatch this step''s command. Deterministic UUID v5 derived from (saga_id, step_index, direction). Stored here for traceability: correlates this log entry with the outbox_events row and the NATS message that was delivered.';

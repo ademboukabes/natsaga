@@ -51,9 +51,8 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import Interval, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .core.models import SagaState
@@ -205,7 +204,7 @@ class TimeoutChecker:
 
     async def _fetch_expired(
         self,
-    ) -> list[tuple[uuid.UUID, int, str, str, datetime]]:
+    ) -> list[tuple[uuid.UUID, int, str, str, float]]:
         """
         Fetch up to _POLL_BATCH_SIZE sagas whose step_deadline has passed.
 
@@ -218,12 +217,16 @@ class TimeoutChecker:
         several applications can share the saga tables without one checker
         failing on another application's sagas.
 
-        Returns a list of (saga_id, current_step, status, saga_type, step_deadline).
+        Deadlines are compared with the database clock (now()), the same clock
+        that set them, so clock skew between machines cannot fire a timeout
+        early or late.
+
+        Returns a list of (saga_id, current_step, status, saga_type, overdue_seconds).
         """
         saga_types = [cls.saga_type for cls in self._orchestrator.registered_sagas()]
         if not saga_types:
             return []
-        now = datetime.now(tz=UTC)
+        overdue = type_coerce(func.now() - SagaState.step_deadline, Interval())
         async with self._session_factory() as session, session.begin():
             result = await session.execute(
                 select(
@@ -231,13 +234,13 @@ class TimeoutChecker:
                     SagaState.current_step,
                     SagaState.status,
                     SagaState.saga_type,
-                    SagaState.step_deadline,
+                    overdue.label("overdue"),
                 )
                 .where(
                     SagaState.status.in_(["running", "compensating"]),
                     SagaState.saga_type.in_(saga_types),
                     SagaState.step_deadline.is_not(None),
-                    SagaState.step_deadline < now,
+                    SagaState.step_deadline < func.now(),
                 )
                 .order_by(SagaState.step_deadline)
                 .limit(_POLL_BATCH_SIZE)
@@ -251,7 +254,7 @@ class TimeoutChecker:
                 int(r.current_step),
                 str(r.status),
                 str(r.saga_type),
-                r.step_deadline,
+                r.overdue.total_seconds(),
             )
             for r in rows
         ]
@@ -262,7 +265,7 @@ class TimeoutChecker:
         step_index: int,
         status: str,
         saga_type: str,
-        deadline: datetime,
+        overdue_seconds: float,
     ) -> bool:
         """
         Trigger compensation for a single timed-out saga step.
@@ -274,7 +277,6 @@ class TimeoutChecker:
         state before any mutation — if the step was completed between the poll
         and this call, the guard skips it cleanly.
         """
-        overdue_seconds = (datetime.now(tz=UTC) - deadline).total_seconds()
         error = (
             f"Step timeout: no response received within the configured deadline. "
             f"Overdue by {overdue_seconds:.1f}s. "
