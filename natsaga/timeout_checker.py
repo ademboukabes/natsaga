@@ -48,6 +48,7 @@ deployments.
 """
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -175,14 +176,18 @@ class TimeoutChecker:
     async def _loop(self) -> None:
         """Main polling loop. Runs until _stop_event is set."""
         while not self._stop_event.is_set():
+            batch_full = False
             try:
                 expired = await self._fetch_expired()
                 if expired:
                     logger.info(
                         "TimeoutChecker: %d expired saga(s) detected.", len(expired)
                     )
-                    for saga_id, step_index, status, saga_type, deadline in expired:
-                        await self._handle_timeout(saga_id, step_index, status, saga_type, deadline)
+                handled = [await self._handle_timeout(*row) for row in expired]
+                # A full, fully-handled batch means there may be more backlog:
+                # go again without waiting. (If anything failed, wait — those
+                # rows would come straight back and spin the loop.)
+                batch_full = len(expired) == _POLL_BATCH_SIZE and all(handled)
             except Exception as exc:
                 # Log and continue — a transient DB error should not kill the worker.
                 logger.exception(
@@ -191,14 +196,12 @@ class TimeoutChecker:
                     self._poll_interval,
                 )
 
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(self._stop_event.wait()),
-                    timeout=self._poll_interval,
-                )
-                break  # stop_event was set
-            except TimeoutError:
-                pass  # normal: poll interval elapsed, run next tick
+            if batch_full:
+                continue
+            # Not shielded: cancelling Event.wait() is safe, and shielding it
+            # would leak one pending waiter task per tick.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._poll_interval)
 
     async def _fetch_expired(
         self,
@@ -211,8 +214,15 @@ class TimeoutChecker:
         released when this transaction ends — the actual state mutation happens
         in the orchestrator, under its own SELECT FOR UPDATE and state guard.
 
+        Only sagas of types registered on the orchestrator are considered, so
+        several applications can share the saga tables without one checker
+        failing on another application's sagas.
+
         Returns a list of (saga_id, current_step, status, saga_type, step_deadline).
         """
+        saga_types = [cls.saga_type for cls in self._orchestrator.registered_sagas()]
+        if not saga_types:
+            return []
         now = datetime.now(tz=UTC)
         async with self._session_factory() as session, session.begin():
             result = await session.execute(
@@ -225,6 +235,7 @@ class TimeoutChecker:
                 )
                 .where(
                     SagaState.status.in_(["running", "compensating"]),
+                    SagaState.saga_type.in_(saga_types),
                     SagaState.step_deadline.is_not(None),
                     SagaState.step_deadline < now,
                 )
@@ -252,9 +263,11 @@ class TimeoutChecker:
         status: str,
         saga_type: str,
         deadline: datetime,
-    ) -> None:
+    ) -> bool:
         """
         Trigger compensation for a single timed-out saga step.
+
+        Returns False if handling raised (the error is logged).
 
         Delegates to on_step_failure() / on_compensation_failure() with
         timed_out=True. The orchestrator's SELECT FOR UPDATE re-validates the
@@ -290,3 +303,5 @@ class TimeoutChecker:
                 step_index,
                 exc,
             )
+            return False
+        return True
