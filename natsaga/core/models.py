@@ -268,13 +268,17 @@ class SagaState(Base):
     )
 
     # ── Relationship ─────────────────────────────────────────────────────────
-    # Ordered audit trail of step executions. Never eagerly loaded (noload).
+    # Ordered audit trail of step executions. Never loaded implicitly:
+    # lazy="raise" makes an accidental (async-unsafe) lazy load fail loudly;
+    # query SagaStepLog explicitly or use selectinload(). Deleting a saga
+    # relies on the database's ON DELETE CASCADE (passive_deletes).
     step_logs: Mapped[list["SagaStepLog"]] = relationship(
         "SagaStepLog",
         back_populates="saga",
         order_by="SagaStepLog.id",
         cascade="all, delete-orphan",
-        lazy="noload",
+        passive_deletes=True,
+        lazy="raise",
     )
 
     def __repr__(self) -> str:
@@ -321,16 +325,12 @@ class SagaStepLog(Base):
             "outcome IN ('pending', 'success', 'failure', 'timeout')",
             name="chk_step_outcome",
         ),
-        # ── Index: fetch ordered history for a given saga ────────────────────
-        # Supports the incident investigation query above.
-        # (saga_id, step_index, direction) covers:
-        #   - "show me all forward executions for step N"
-        #   - "show me all attempts in step-index order"
-        Index("idx_step_log_saga", "saga_id", "step_index", "direction"),
         # ── Uniqueness: prevent duplicate log entries ─────────────────────────
         # A (saga_id, step_index, direction) combination should appear at most
         # once in V1 (no retries within a step). Enforced here to catch
-        # bugs in the orchestrator logic early.
+        # bugs in the orchestrator logic early. Its backing index also serves
+        # the orchestrator's per-step lookups and the investigation query
+        # above (leading saga_id column) — no separate index is needed.
         UniqueConstraint(
             "saga_id",
             "step_index",

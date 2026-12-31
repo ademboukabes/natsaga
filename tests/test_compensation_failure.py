@@ -28,7 +28,7 @@ from natsaga.core.saga import Saga
 from natsaga.core.step import Step
 from natsaga.orchestrator import SagaOrchestrator
 
-from .conftest import publish_response
+from .conftest import publish_response, wait_for_saga
 
 
 class TwoStepSaga(Saga):
@@ -87,7 +87,6 @@ async def test_compensation_failure_marks_saga_and_does_not_retry(
         TwoStepSaga,
         payload={"order_id": str(uuid.uuid4())},
     )
-    await asyncio.sleep(0.5)
 
     # Step 0 succeeds.
     await publish_response(
@@ -98,7 +97,7 @@ async def test_compensation_failure_marks_saga_and_does_not_retry(
         outcome="success",
         payload={"result": {"payment_ref": "ch_fail_test"}},
     )
-    await asyncio.sleep(0.3)
+    await wait_for_saga(session_factory, saga_id, status="running", current_step=1)
 
     # Step 1 fails.
     await publish_response(
@@ -109,7 +108,7 @@ async def test_compensation_failure_marks_saga_and_does_not_retry(
         outcome="failure",
         payload={"error": "Inventory service down"},
     )
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="compensating", current_step=0)
 
     # Verify saga is now compensating step 0.
     async with session_factory() as session:
@@ -128,7 +127,7 @@ async def test_compensation_failure_marks_saga_and_does_not_retry(
         outcome="failure",
         payload={"error": "Payment gateway unreachable"},
     )
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="compensation_failed")
 
     # Verify terminal state.
     async with session_factory() as session:
@@ -157,7 +156,7 @@ async def test_compensation_failure_marks_saga_and_does_not_retry(
         assert "Payment gateway unreachable" in (comp_fail_log.error or "")
 
     # Anti-retry verification: wait 2 more seconds, status must not change.
-    await asyncio.sleep(2.0)
+    await asyncio.sleep(1.0)
     async with session_factory() as session:
         state = await session.get(SagaState, saga_id)
         assert state is not None

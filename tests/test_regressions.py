@@ -21,7 +21,7 @@ from natsaga.core.models import SagaState, SagaStepLog
 from natsaga.observability import SagaMetrics
 from natsaga.orchestrator import SagaOrchestrator
 
-from .conftest import ThreeStepSaga, publish_response
+from .conftest import ThreeStepSaga, publish_response, wait_for_saga
 
 
 async def _log(
@@ -56,15 +56,16 @@ async def test_late_forward_response_does_not_complete_compensation(
 
     saga_id = await orchestrator.start(ThreeStepSaga, payload={"order_id": "late"})
     await publish_response(nats_client, "payment.reserve", saga_id, 0, "success")
-    await asyncio.sleep(0.3)
+    await wait_for_saga(session_factory, saga_id, status="running", current_step=1)
     await publish_response(
         nats_client, "inventory.reserve", saga_id, 1, "failure", {"error": "no stock"}
     )
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="compensating", current_step=0)
 
-    # The late duplicate of step 0's forward success.
+    # The late duplicate of step 0's forward success. Nothing must happen, so
+    # there is no state to wait for: give the listener time to process it.
     await publish_response(nats_client, "payment.reserve", saga_id, 0, "success")
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(1.0)
 
     async with session_factory() as session:
         state = await session.get(SagaState, saga_id)
@@ -81,12 +82,7 @@ async def test_late_forward_response_does_not_complete_compensation(
 
     # The real compensation response finishes the rollback.
     await publish_response(nats_client, "payment.release", saga_id, 0, "success")
-    await asyncio.sleep(0.5)
-
-    async with session_factory() as session:
-        state = await session.get(SagaState, saga_id)
-        assert state is not None
-        assert state.status == "failed"
+    await wait_for_saga(session_factory, saga_id, status="failed")
 
 
 @pytest.mark.integration
@@ -181,3 +177,33 @@ async def test_metrics_recorded_for_committed_transitions(
         "saga_step_duration_seconds_count",
         {**labels, "step_name": "schedule_shipping", "direction": "forward"},
     ) == 1
+
+
+@pytest.mark.integration
+async def test_two_listeners_share_one_consumer(
+    orchestrator: SagaOrchestrator,
+    session_factory: async_sessionmaker[AsyncSession],
+    nats_client: Any,
+    listener_factory: Any,
+) -> None:
+    """
+    Horizontal scaling: a second listener process binds to the same durable
+    consumer (a push consumer used to refuse it), and every saga completes.
+    """
+    first = listener_factory(orchestrator)
+    second = listener_factory(orchestrator)
+    await first.start()
+    await second.start()
+
+    saga_ids = [await orchestrator.start(ThreeStepSaga, payload={"n": i}) for i in range(10)]
+    subjects = ["payment.reserve", "inventory.reserve", "shipping.schedule"]
+    for step_index, subject in enumerate(subjects):
+        for saga_id in saga_ids:
+            await publish_response(nats_client, subject, saga_id, step_index, "success")
+        for saga_id in saga_ids:
+            if step_index < 2:
+                await wait_for_saga(
+                    session_factory, saga_id, status="running", current_step=step_index + 1
+                )
+            else:
+                await wait_for_saga(session_factory, saga_id, status="completed")

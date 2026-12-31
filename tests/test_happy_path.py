@@ -10,7 +10,6 @@ Scenario
 5. Assert: context accumulates results from all 3 steps
 """
 
-import asyncio
 import uuid
 from typing import Any
 
@@ -21,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from natsaga.core.models import SagaState, SagaStepLog
 from natsaga.orchestrator import SagaOrchestrator
 
-from .conftest import ThreeStepSaga, publish_response
+from .conftest import ThreeStepSaga, publish_response, wait_for_saga
 
 
 @pytest.mark.integration
@@ -42,9 +41,6 @@ async def test_happy_path_all_steps_succeed(
         payload={"order_id": str(uuid.uuid4()), "amount": 99.90},
     )
 
-    # Give the relay time to publish the first step command.
-    await asyncio.sleep(0.5)
-
     # Step 0: reserve_payment succeeds
     await publish_response(
         nats_client,
@@ -54,7 +50,7 @@ async def test_happy_path_all_steps_succeed(
         outcome="success",
         payload={"result": {"payment_ref": "ch_123"}},
     )
-    await asyncio.sleep(0.3)
+    await wait_for_saga(session_factory, saga_id, status="running", current_step=1)
 
     # Step 1: reserve_inventory succeeds
     await publish_response(
@@ -65,7 +61,7 @@ async def test_happy_path_all_steps_succeed(
         outcome="success",
         payload={"result": {"reservation_id": "inv_456"}},
     )
-    await asyncio.sleep(0.3)
+    await wait_for_saga(session_factory, saga_id, status="running", current_step=2)
 
     # Step 2: schedule_shipping succeeds
     await publish_response(
@@ -76,7 +72,7 @@ async def test_happy_path_all_steps_succeed(
         outcome="success",
         payload={"result": {"tracking_id": "trk_789"}},
     )
-    await asyncio.sleep(0.5)
+    await wait_for_saga(session_factory, saga_id, status="completed")
 
     async with session_factory() as session:
         state = await session.get(SagaState, saga_id)

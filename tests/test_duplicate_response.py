@@ -61,7 +61,6 @@ async def test_duplicate_response_is_idempotent_concurrent(
         ThreeStepSaga,
         payload={"order_id": str(uuid.uuid4()), "amount": 79.99},
     )
-    await asyncio.sleep(0.3)
 
     # Fire two concurrent on_step_success() for step 0.
     # asyncio.gather() runs them concurrently in the same event loop.

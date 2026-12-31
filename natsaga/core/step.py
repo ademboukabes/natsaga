@@ -91,12 +91,37 @@ class Step:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("Step.name must not be empty.")
-        if not self.action_subject:
-            raise ValueError(f"Step {self.name!r}: action_subject must not be empty.")
-        if not self.compensation_subject:
-            raise ValueError(f"Step {self.name!r}: compensation_subject must not be empty.")
+        _validate_subject(self.name, "action_subject", self.action_subject)
+        _validate_subject(self.name, "compensation_subject", self.compensation_subject)
+        if self.action_subject == self.compensation_subject:
+            raise ValueError(
+                f"Step {self.name!r}: action_subject and compensation_subject must "
+                f"differ (both are {self.action_subject!r}) — the listener derives "
+                "the direction of a response from its subject."
+            )
         if self.timeout_seconds < 1:
             raise ValueError(
                 f"Step {self.name!r}: timeout_seconds must be >= 1, "
                 f"got {self.timeout_seconds}."
             )
+
+
+def _validate_subject(step_name: str, field: str, subject: str) -> None:
+    """
+    Reject subjects that cannot be published to literally.
+
+    A command subject is used verbatim as a publish subject and as the prefix
+    of "{subject}.response.>", so it must be a concrete NATS subject: non-empty
+    dot-separated tokens, no wildcards, no whitespace.
+    """
+    if not subject:
+        raise ValueError(f"Step {step_name!r}: {field} must not be empty.")
+    tokens = subject.split(".")
+    if any(
+        not token or token in ("*", ">") or any(c.isspace() for c in token)
+        for token in tokens
+    ):
+        raise ValueError(
+            f"Step {step_name!r}: {field}={subject!r} is not a valid concrete NATS "
+            "subject (empty tokens, wildcards and whitespace are not allowed)."
+        )

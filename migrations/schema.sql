@@ -41,7 +41,6 @@ CREATE TABLE saga_step_log (
 	CONSTRAINT uq_step_log_attempt UNIQUE (saga_id, step_index, direction), 
 	FOREIGN KEY(saga_id) REFERENCES saga_state (id) ON DELETE CASCADE
 );
-CREATE INDEX idx_step_log_saga ON saga_step_log (saga_id, step_index, direction);
 COMMENT ON COLUMN saga_step_log.id IS 'Sequential PK. BIGSERIAL provides strict insertion order — ORDER BY id is equivalent to chronological order for this table.';
 COMMENT ON COLUMN saga_step_log.saga_id IS 'References the parent saga. Cascades delete for cleanup.';
 COMMENT ON COLUMN saga_step_log.step_index IS 'Zero-indexed position of the step in the saga''s step list.';
