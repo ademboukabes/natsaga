@@ -1,9 +1,9 @@
 """
-SagaListener — NATS JetStream subscriber for saga step responses.
+SagaListener — NATS JetStream consumer for saga step responses.
 
 Responsibilities
 ----------------
-Subscribes to the response subjects of every registered saga and routes each
+Consumes the response subjects of every registered saga and routes each
 incoming message to the matching SagaOrchestrator method:
 
   {action_subject}.response.{saga_id}.{step_index}
@@ -29,15 +29,10 @@ with a JSON object body:
     {"outcome": "success", "result": {"payment_ref": "ch_123"}}   # result optional
     {"outcome": "failure", "error": "Insufficient funds"}
 
-The direction (forward vs compensate) is derived from the subject, not from
-the saga's current status. This matters: a late or redelivered *forward*
-response for step N must never be mistaken for the *compensation* response of
-step N once the saga has started rolling back.
-
-If the same subject is used both as an action and as a compensation subject
-(across registered sagas), the subject alone is ambiguous; in that case only,
-the listener falls back to the saga's current status to pick the direction,
-and logs a warning at subscription time.
+The direction (forward vs compensate) is derived from the subject, never from
+the saga's current status: a late or redelivered *forward* response for step N
+must not be mistaken for the *compensation* response of step N once the saga
+is rolling back. Registration guarantees each subject serves one direction.
 
 Worked example (microservice side)
 -----------------------------------
@@ -60,40 +55,54 @@ Worked example (microservice side)
         )
         await msg.ack()
 
-JetStream consumer configuration
-----------------------------------
-The listener creates one push-based durable consumer per subject, filtering on
-"{subject}.response.>". A single stream (e.g. "SAGA_RESPONSES") can carry the
-responses of every saga type and step.
+JetStream consumer
+------------------
+The listener uses a single durable **pull** consumer (default name "natsaga")
+on the configured stream, filtering on "{subject}.response.>" for every
+registered subject (``filter_subjects``, NATS server >= 2.10). Consequences:
+
+- Horizontal scaling: any number of listener processes can share the same
+  consumer; JetStream spreads messages across them.
+- Throughput: messages are fetched in batches and processed concurrently
+  (bounded by ``batch_size``). Responses for the same saga are serialized by
+  the orchestrator's row lock, so concurrency is safe.
+- The consumer is created or updated on start, so registering a new saga type
+  only requires restarting the listener.
+
+Applications that register *different* sagas but share a stream must use
+distinct ``consumer_name`` values, otherwise they overwrite each other's
+filter subjects.
 
 Delivery and poison messages
 -----------------------------
 - ACK after successful routing — including business failures, which are
   outcomes, not delivery errors.
 - TERM (no redelivery) for messages that can never succeed: unparseable
-  subject, invalid JSON, missing/invalid outcome, non-object result.
+  subject, unknown subject, invalid JSON, missing/invalid outcome, non-object
+  result.
 - NAK with a delay on unexpected errors (e.g. database unavailable), bounded by
   the consumer's max_deliver. Duplicate redeliveries are harmless: the
   orchestrator's SELECT FOR UPDATE guard turns them into no-ops.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
-from collections.abc import Callable, Coroutine
 from typing import Any
 
+import nats.errors
 from nats.aio.client import Client as NatsClient
 from nats.aio.msg import Msg
 from nats.js import JetStreamContext
-from nats.js.api import ConsumerConfig, DeliverPolicy
-from sqlalchemy import select
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
-from .core.models import SagaState
-from .orchestrator import COMPENSATE, FORWARD, SagaOrchestrator
+from .orchestrator import FORWARD, SagaOrchestrator
 
 logger = logging.getLogger(__name__)
+
+_RESPONSE_TOKEN = "response"
 
 
 class _MalformedMessage(Exception):
@@ -102,24 +111,20 @@ class _MalformedMessage(Exception):
 
 class SagaListener:
     """
-    NATS JetStream subscriber that routes saga step responses to the orchestrator.
+    JetStream pull consumer that routes saga step responses to the orchestrator.
 
     Usage::
 
         nc = await nats.connect("nats://localhost:4222")
-        js = nc.jetstream()
+        listener = SagaListener(nc.jetstream(), orchestrator, stream_name="SAGA_RESPONSES")
 
-        listener = SagaListener(
-            js=js,
-            orchestrator=orchestrator,
-            stream_name="SAGA_RESPONSES",
-        )
+        await listener.start()      # create/update the consumer, begin consuming
+        ...
+        await listener.stop()       # finish the in-flight batch, then stop
 
-        await listener.subscribe_all()
-        await listener.run_forever()
+    Or, as the main coroutine of a worker process::
 
-        # Graceful shutdown:
-        await listener.stop()
+        await listener.run_forever()   # returns after stop() is called
     """
 
     def __init__(
@@ -128,9 +133,12 @@ class SagaListener:
         orchestrator: SagaOrchestrator,
         stream_name: str,
         *,
+        consumer_name: str = "natsaga",
         ack_wait_seconds: float = 30.0,
         max_deliver: int = 10,
         nak_delay_seconds: float = 2.0,
+        batch_size: int = 32,
+        fetch_timeout_seconds: float = 5.0,
     ) -> None:
         """
         Parameters
@@ -143,130 +151,168 @@ class SagaListener:
             Name of the JetStream stream that carries saga response messages.
             The stream must be pre-configured by the operator to capture all
             response subjects: "{subject}.response.>"
+        consumer_name:
+            Durable consumer name. Every listener process of one application
+            uses the same name; different applications sharing a stream need
+            different names. Default: "natsaga".
         ack_wait_seconds:
             How long JetStream waits before re-delivering an un-ACK'd message.
-            Must be longer than the expected database transaction time. Default: 30s.
+            Must be longer than processing one batch. Default: 30s.
         max_deliver:
             Maximum delivery attempts per message before JetStream gives up
-            (a MAX_DELIVERIES advisory is emitted). Bounds retries of a message
-            that keeps failing. Default: 10. Use -1 for unlimited.
+            (a MAX_DELIVERIES advisory is emitted). Default: 10. -1 = unlimited.
         nak_delay_seconds:
-            Delay before JetStream redelivers a message NAK'd after an
-            unexpected error. Default: 2s.
+            Delay before redelivery of a message NAK'd after an unexpected error.
+        batch_size:
+            Messages fetched per request, processed concurrently. Keep it at or
+            below your database pool size. Default: 32.
+        fetch_timeout_seconds:
+            How long one fetch request waits for messages. Default: 5s.
         """
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
         self._js = js
         self._orchestrator = orchestrator
         self._stream_name = stream_name
+        self._consumer_name = consumer_name
         self._ack_wait_seconds = ack_wait_seconds
         self._max_deliver = max_deliver
         self._nak_delay_seconds = nak_delay_seconds
-        self._subscriptions: list[Any] = []
+        self._batch_size = batch_size
+        self._fetch_timeout = fetch_timeout_seconds
+
+        self._directions: dict[str, str] = {}
+        self._psub: Any = None
+        self._task: asyncio.Task[None] | None = None
+        self._inflight: asyncio.Future[Any] | None = None
         self._stop_event = asyncio.Event()
 
-    # ── Subscription management ───────────────────────────────────────────────
+    # ── Lifecycle ─────────────────────────────────────────────────────────────
 
-    def _subject_directions(self) -> dict[str, set[str]]:
-        """Map every action/compensation subject to the direction(s) it serves."""
-        directions: dict[str, set[str]] = {}
-        for saga_cls in self._orchestrator.registered_sagas():
-            for step in saga_cls.steps():
-                directions.setdefault(step.action_subject, set()).add(FORWARD)
-                directions.setdefault(step.compensation_subject, set()).add(COMPENSATE)
-        return directions
+    async def start(self) -> None:
+        """
+        Create or update the durable pull consumer and start consuming in the
+        background. Returns immediately. Call stop() to shut down.
+        """
+        if self._task is not None and not self._task.done():
+            raise RuntimeError("SagaListener is already running.")
+
+        self._directions = self._orchestrator.subject_directions()
+        if not self._directions:
+            raise RuntimeError(
+                "No saga registered on the orchestrator — nothing to listen to. "
+                "Call orchestrator.register(YourSaga) first."
+            )
+        filter_subjects = sorted(f"{s}.{_RESPONSE_TOKEN}.>" for s in self._directions)
+
+        await self._js.add_consumer(
+            self._stream_name,
+            ConsumerConfig(
+                name=self._consumer_name,
+                durable_name=self._consumer_name,
+                deliver_policy=DeliverPolicy.ALL,
+                ack_policy=AckPolicy.EXPLICIT,
+                ack_wait=self._ack_wait_seconds,
+                max_deliver=self._max_deliver,
+                filter_subjects=filter_subjects,
+            ),
+        )
+        self._psub = await self._js.pull_subscribe_bind(
+            consumer=self._consumer_name, stream=self._stream_name
+        )
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._loop(), name="natsaga-listener")
+        logger.info(
+            "SagaListener started: stream=%r consumer=%r subjects=%d batch_size=%d",
+            self._stream_name,
+            self._consumer_name,
+            len(filter_subjects),
+            self._batch_size,
+        )
 
     async def subscribe_all(self) -> None:
+        """Backward-compatible alias of start()."""
+        await self.start()
+
+    async def run_forever(self) -> None:
+        """Start (if needed) and block until stop() is called."""
+        if self._task is None:
+            await self.start()
+        await self._stop_event.wait()
+
+    async def stop(self) -> None:
         """
-        Create JetStream push subscriptions for all registered saga types.
-
-        One subscription is created per unique action_subject and
-        compensation_subject across all registered sagas, filtering on
-        "{subject}.response.>" within the configured stream.
-
-        Call this once after creating the listener and before run_forever().
+        Stop consuming. The batch being processed (if any) is allowed to finish,
+        so its messages are acknowledged instead of waiting for redelivery.
+        Safe to call multiple times.
         """
-        for subject, directions in sorted(self._subject_directions().items()):
-            direction: str | None
-            if len(directions) == 1:
-                direction = next(iter(directions))
-            else:
-                direction = None
-                logger.warning(
-                    "Subject %r is used both as an action and as a compensation "
-                    "subject. Responses on it are routed by the saga's current "
-                    "status, which cannot tell a late forward response from a "
-                    "compensation response. Use distinct subjects.",
-                    subject,
-                )
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        if self._inflight is not None:
+            with contextlib.suppress(Exception):
+                await self._inflight
+            self._inflight = None
+        if self._psub is not None:
+            with contextlib.suppress(Exception):
+                await self._psub.unsubscribe()
+            self._psub = None
+        logger.info("SagaListener stopped.")
 
-            filter_subject = f"{subject}.response.>"
-            durable_name = _durable_name(subject)
-            sub = await self._js.subscribe(
-                filter_subject,
-                stream=self._stream_name,
-                durable=durable_name,
-                config=ConsumerConfig(
-                    deliver_policy=DeliverPolicy.ALL,
-                    ack_wait=self._ack_wait_seconds,
-                    max_deliver=self._max_deliver,
-                ),
-                cb=self._make_handler(subject, direction),
-                manual_ack=True,
+    @classmethod
+    async def from_nats_client(
+        cls,
+        nc: NatsClient,
+        orchestrator: SagaOrchestrator,
+        stream_name: str,
+        **kwargs: Any,
+    ) -> "SagaListener":
+        """Convenience constructor from a connected NatsClient."""
+        return cls(nc.jetstream(), orchestrator, stream_name, **kwargs)
+
+    # ── Consume loop ──────────────────────────────────────────────────────────
+
+    async def _loop(self) -> None:
+        """Fetch batches until stopped; each batch is processed concurrently."""
+        while not self._stop_event.is_set():
+            try:
+                msgs = await self._psub.fetch(self._batch_size, timeout=self._fetch_timeout)
+            except nats.errors.TimeoutError:
+                continue  # no messages within fetch_timeout — poll again
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("SagaListener fetch failed: %s — retrying in 1s.", exc)
+                await asyncio.sleep(1.0)
+                continue
+
+            # Shielded so that stop() cancelling the loop never interrupts a
+            # batch mid-transaction; stop() awaits it instead.
+            self._inflight = asyncio.ensure_future(
+                asyncio.gather(*(self._handle_message(m) for m in msgs))
             )
-            self._subscriptions.append(sub)
-            logger.info(
-                "Subscribed: subject=%r durable=%r stream=%r direction=%s",
-                filter_subject,
-                durable_name,
-                self._stream_name,
-                direction or "ambiguous",
-            )
+            await asyncio.shield(self._inflight)
+            self._inflight = None
 
-    def _make_handler(
-        self, base_subject: str, direction: str | None
-    ) -> Callable[[Msg], Coroutine[Any, Any, None]]:
-        """Build a message handler coroutine bound to a base subject and direction."""
-
-        async def handler(msg: Msg) -> None:
-            await self._handle_message(msg, base_subject, direction)
-
-        return handler
-
-    async def _handle_message(
-        self,
-        msg: Msg,
-        base_subject: str,
-        direction: str | None,
-    ) -> None:
+    async def _handle_message(self, msg: Msg) -> None:
         """
-        Parse a response message and route it to the orchestrator.
-
-        Subject format:  {base_subject}.response.{saga_id}.{step_index}
-        Payload format:  {"outcome": "success"|"failure", "result": {...}|"error": "..."}
-
-        direction is FORWARD or COMPENSATE when the subject determines it, or
-        None when the subject is ambiguous (status-based fallback).
+        Parse a response message, route it to the orchestrator, and settle it
+        (ACK on success, TERM if malformed, NAK with delay on unexpected errors).
+        Never raises.
         """
         try:
-            saga_id, step_index, outcome, body = _parse_message(msg, base_subject)
-
-            if direction is None:
-                direction = await self._direction_from_status(saga_id)
-                if direction is None:
-                    logger.warning(
-                        "Response for saga_id=%s on ambiguous subject %r while the "
-                        "saga is not active — discarding.",
-                        saga_id,
-                        msg.subject,
-                    )
-                    await msg.ack()
-                    return
-
+            saga_id, step_index, direction, outcome, body = _parse_message(
+                msg, self._directions
+            )
             await self._route(saga_id, step_index, direction, outcome, body)
             await msg.ack()
 
         except _MalformedMessage as exc:
             logger.error("Malformed response on %r: %s — terminating.", msg.subject, exc)
-            await msg.term()
+            await _settle(msg.term())
 
         except Exception as exc:
             attempt = _delivery_attempt(msg)
@@ -277,7 +323,7 @@ class SagaListener:
                 self._max_deliver,
                 exc,
             )
-            await msg.nak(delay=self._nak_delay_seconds)
+            await _settle(msg.nak(delay=self._nak_delay_seconds))
 
     async def _route(
         self,
@@ -301,115 +347,48 @@ class SagaListener:
             else:
                 await orch.on_compensation_failure(saga_id, step_index, error)
 
-    async def _direction_from_status(self, saga_id: uuid.UUID) -> str | None:
-        """
-        Fallback for ambiguous subjects: infer the direction from saga status.
-
-        Read-only, unlocked: the orchestrator's SELECT FOR UPDATE guard is what
-        provides concurrency safety.
-        """
-        async with self._orchestrator.session_factory() as session:
-            status = await session.scalar(
-                select(SagaState.status).where(SagaState.id == saga_id)
-            )
-        if status == "running":
-            return FORWARD
-        if status == "compensating":
-            return COMPENSATE
-        return None
-
-    # ── Lifecycle ─────────────────────────────────────────────────────────────
-
-    async def run_forever(self) -> None:
-        """
-        Block until stop() is called.
-
-        JetStream push subscriptions deliver messages via callbacks — no
-        explicit poll loop is needed. This method exists to keep the listener
-        alive (e.g. as the main coroutine of a worker process).
-        """
-        logger.info("SagaListener running. Waiting for messages...")
-        await self._stop_event.wait()
-        logger.info("SagaListener stopped.")
-
-    async def stop(self) -> None:
-        """Signal run_forever() to return and unsubscribe all consumers."""
-        for sub in self._subscriptions:
-            try:
-                await sub.unsubscribe()
-            except Exception as exc:
-                logger.warning("Error unsubscribing: %s", exc)
-        self._subscriptions.clear()
-        self._stop_event.set()
-
-    @classmethod
-    async def from_nats_client(
-        cls,
-        nc: NatsClient,
-        orchestrator: SagaOrchestrator,
-        stream_name: str,
-        **kwargs: Any,
-    ) -> "SagaListener":
-        """Convenience constructor from a connected NatsClient."""
-        return cls(js=nc.jetstream(), orchestrator=orchestrator, stream_name=stream_name, **kwargs)
-
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def _durable_name(subject: str) -> str:
+def _parse_subject(full_subject: str) -> tuple[str, uuid.UUID, int] | None:
     """
-    Derive a JetStream durable consumer name from a subject.
-
-    Replaces dots with underscores (JetStream durable names cannot contain dots).
-    Prefixed with "natsaga_" to avoid collision with other consumers on the stream.
-    E.g. "payment.reserve" → "natsaga_payment_reserve"
-    """
-    return "natsaga_" + subject.replace(".", "_")
-
-
-def _parse_subject(
-    full_subject: str,
-    base_subject: str,
-) -> tuple[uuid.UUID, int] | None:
-    """
-    Parse saga_id and step_index from a response subject.
+    Split a response subject into (base_subject, saga_id, step_index).
 
     Expected format, exactly: {base_subject}.response.{saga_id}.{step_index}
-    Returns None if the subject does not match the expected pattern.
+    Returns None if the subject does not match.
     """
-    prefix = f"{base_subject}.response."
-    if not full_subject.startswith(prefix):
+    tokens = full_subject.split(".")
+    if len(tokens) < 4 or tokens[-3] != _RESPONSE_TOKEN:
         return None
-
-    parts = full_subject[len(prefix):].split(".")
-    if len(parts) != 2:
-        return None
-
     try:
-        saga_id = uuid.UUID(parts[0])
-        step_index = int(parts[1])
+        saga_id = uuid.UUID(tokens[-2])
+        step_index = int(tokens[-1])
     except ValueError:
         return None
     if step_index < 0:
         return None
-    return saga_id, step_index
+    return ".".join(tokens[:-3]), saga_id, step_index
 
 
 def _parse_message(
-    msg: Msg, base_subject: str
-) -> tuple[uuid.UUID, int, str, dict[str, Any]]:
+    msg: Msg, directions: dict[str, str]
+) -> tuple[uuid.UUID, int, str, str, dict[str, Any]]:
     """
     Validate a response message. Raises _MalformedMessage if it can never be processed.
 
-    Returns (saga_id, step_index, outcome, body).
+    Returns (saga_id, step_index, direction, outcome, body).
     """
-    parsed = _parse_subject(msg.subject, base_subject)
+    parsed = _parse_subject(msg.subject)
     if parsed is None:
         raise _MalformedMessage(
-            f"subject does not match '{base_subject}.response.<saga_id>.<step_index>'"
+            "subject does not match '<subject>.response.<saga_id>.<step_index>'"
         )
-    saga_id, step_index = parsed
+    base_subject, saga_id, step_index = parsed
+
+    direction = directions.get(base_subject)
+    if direction is None:
+        raise _MalformedMessage(f"no registered step uses subject {base_subject!r}")
 
     try:
         body = json.loads(msg.data)
@@ -426,7 +405,15 @@ def _parse_message(
     if result is not None and not isinstance(result, dict):
         raise _MalformedMessage(f"result must be a JSON object, got {type(result).__name__}")
 
-    return saga_id, step_index, outcome, body
+    return saga_id, step_index, direction, outcome, body
+
+
+async def _settle(action: Any) -> None:
+    """Await a term()/nak() call, logging instead of raising if it fails."""
+    try:
+        await action
+    except Exception as exc:
+        logger.warning("Failed to settle message: %s", exc)
 
 
 def _delivery_attempt(msg: Msg) -> int | None:
